@@ -1,0 +1,376 @@
+import { useRef, useState } from 'react';
+import { useStore } from '../lib/store';
+import { CopyButton, LocateButton, timeAgo } from './ui';
+import { Icon } from './Icons';
+import type { AppState } from '../lib/types';
+import type { SyncInfo } from '../lib/store';
+
+function SyncLine({ sync, now }: { sync: SyncInfo; now: number }) {
+  if (sync.status === 'syncing') return <>Syncing…</>;
+  if (sync.status === 'offline') {
+    return <>Offline — changes are saved on this device and sync when the signal returns.</>;
+  }
+  if (sync.status === 'error') {
+    return <>Not reaching the server right now. Your list is safe on this device.</>;
+  }
+  if (sync.pending) return <>Sending your latest changes…</>;
+  if (sync.lastSyncedAt) {
+    return <>Up to date · synced {timeAgo(new Date(sync.lastSyncedAt).toISOString(), now)}</>;
+  }
+  return <>Connected — changes sync automatically.</>;
+}
+
+export default function SettingsScreen() {
+  const {
+    state,
+    now,
+    updateSettings,
+    replaceState,
+    resetDemo,
+    clearAll,
+    sync,
+    createSharedEvent,
+    joinSharedEvent,
+    leaveSharedEvent,
+    syncNow,
+  } = useStore();
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [status, setStatus] = useState('');
+  const [joinCode, setJoinCode] = useState('');
+
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `crusade-transport-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setStatus('Backup downloaded.');
+  };
+
+  const importData = async (file: File) => {
+    try {
+      const parsed = JSON.parse(await file.text()) as AppState;
+      if (!parsed || !Array.isArray(parsed.families)) {
+        setStatus('That file is not a Crusade Transport backup.');
+        return;
+      }
+      replaceState({
+        version: 1,
+        settings: parsed.settings,
+        families: parsed.families,
+        spots: Array.isArray(parsed.spots) ? parsed.spots : [],
+        messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+      });
+      setStatus(`Loaded ${parsed.families.length} families from the backup.`);
+    } catch {
+      setStatus('Could not read that file.');
+    }
+  };
+
+  return (
+    <div className="stack">
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h2>Shared roster</h2>
+            <p className="card-sub">
+              One code keeps your phone and the laptop on the same list. Editing still works with
+              no signal at the venue, then catches up when the connection returns.
+            </p>
+          </div>
+        </div>
+        <div className="card-body">
+          {sync.code ? (
+            <div className="stack" style={{ gap: 10 }}>
+              <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+                <span className="event-code">{sync.code}</span>
+                <CopyButton text={sync.code} label="Copy code" />
+                <button className="btn sm ghost" onClick={() => void syncNow()}>
+                  Sync now
+                </button>
+              </div>
+              <p className="hint">
+                Type this code on your other device under “Join a shared event”. Anyone holding the
+                code can read and change this roster.
+              </p>
+              <p className="hint">
+                <SyncLine sync={sync} now={now} />
+              </p>
+              <div className="row">
+                <button
+                  className="btn sm danger"
+                  onClick={() => {
+                    if (
+                      confirm(
+                        'Stop syncing on this device? The list stays here, but it will no longer match the shared roster.',
+                      )
+                    ) {
+                      leaveSharedEvent();
+                    }
+                  }}
+                >
+                  Stop syncing on this device
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="stack" style={{ gap: 12 }}>
+              <div className="row">
+                <button
+                  className="btn primary"
+                  onClick={() => void createSharedEvent()}
+                  disabled={sync.status === 'syncing'}
+                >
+                  Create a shared event
+                </button>
+              </div>
+              <p className="hint">You get a 6-character code to type on your other devices.</p>
+              <div className="field">
+                <label htmlFor="join-code">Join a shared event</label>
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    id="join-code"
+                    className="input"
+                    value={joinCode}
+                    onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
+                    placeholder="7KQ4MP"
+                    maxLength={6}
+                    autoCapitalize="characters"
+                    style={{
+                      maxWidth: 160,
+                      letterSpacing: '0.2em',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    }}
+                  />
+                  <button
+                    className="btn"
+                    onClick={() => void joinSharedEvent(joinCode)}
+                    disabled={sync.status === 'syncing' || joinCode.length !== 6}
+                  >
+                    Join
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {sync.error ? (
+            <div className="banner warn" style={{ marginTop: 12 }}>
+              {sync.error}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h2>The function</h2>
+            <p className="card-sub">Shown at the top of every screen and in run sheets</p>
+          </div>
+        </div>
+        <div className="card-body">
+          <div className="form-grid">
+            <div className="field span-2">
+              <label htmlFor="event-name">Function name</label>
+              <input
+                id="event-name"
+                className="input"
+                value={state.settings.eventName}
+                onChange={(event) => updateSettings({ eventName: event.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="event-date">Date</label>
+              <input
+                id="event-date"
+                className="input"
+                type="date"
+                value={state.settings.eventDate}
+                onChange={(event) => updateSettings({ eventDate: event.target.value })}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h2>Venue</h2>
+            <p className="card-sub">Where everyone is going — also the evening pick-up spot</p>
+          </div>
+        </div>
+        <div className="card-body">
+          <div className="form-grid">
+            <div className="field span-2">
+              <label htmlFor="venue-name">Venue name and address</label>
+              <input
+                id="venue-name"
+                className="input"
+                placeholder="Tafawa Balewa Square, Lagos Island"
+                value={state.settings.venueName}
+                onChange={(event) => updateSettings({ venueName: event.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>Pin</label>
+              <div className="row" style={{ gap: 6 }}>
+                <input
+                  className="input"
+                  style={{ width: 96 }}
+                  placeholder="lat"
+                  inputMode="decimal"
+                  value={state.settings.venueLat ?? ''}
+                  onChange={(event) =>
+                    updateSettings({
+                      venueLat: event.target.value === '' ? undefined : Number(event.target.value),
+                    })
+                  }
+                />
+                <input
+                  className="input"
+                  style={{ width: 96 }}
+                  placeholder="lng"
+                  inputMode="decimal"
+                  value={state.settings.venueLng ?? ''}
+                  onChange={(event) =>
+                    updateSettings({
+                      venueLng: event.target.value === '' ? undefined : Number(event.target.value),
+                    })
+                  }
+                />
+              </div>
+              <LocateButton
+                label="Pin where I am standing"
+                onLocate={(pos) => updateSettings({ venueLat: pos.lat, venueLng: pos.lng })}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h2>Ride rules</h2>
+            <p className="card-sub">How the app splits people into cars</p>
+          </div>
+        </div>
+        <div className="card-body">
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="seats">Seats per car</label>
+              <input
+                id="seats"
+                className="input"
+                type="number"
+                min={1}
+                max={8}
+                value={state.settings.seatsPerVehicle}
+                onChange={(event) =>
+                  updateSettings({
+                    seatsPerVehicle: Math.min(8, Math.max(1, Number(event.target.value) || 1)),
+                  })
+                }
+              />
+              <span className="hint">UberX is usually 4 passengers.</span>
+            </div>
+            <div className="field">
+              <label htmlFor="group-km">Group households within (km)</label>
+              <input
+                id="group-km"
+                className="input"
+                type="number"
+                min={0.2}
+                step={0.2}
+                value={state.settings.clusterRadiusKm}
+                onChange={(event) =>
+                  updateSettings({
+                    clusterRadiusKm: Math.max(0.2, Number(event.target.value) || 0.2),
+                  })
+                }
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="snap-km">Prefer saved landmarks within (km)</label>
+              <input
+                id="snap-km"
+                className="input"
+                type="number"
+                min={0.1}
+                step={0.1}
+                value={state.settings.snapRadiusKm}
+                onChange={(event) =>
+                  updateSettings({
+                    snapRadiusKm: Math.max(0.1, Number(event.target.value) || 0.1),
+                  })
+                }
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h2>Your data</h2>
+            <p className="card-sub">
+              Saved on this device. Keep a backup before changing phones.
+            </p>
+          </div>
+        </div>
+        <div className="card-body">
+          <div className="row">
+            <button className="btn" onClick={exportData}>
+              <Icon name="download" width={15} height={15} /> Download backup
+            </button>
+            <button className="btn" onClick={() => fileRef.current?.click()}>
+              <Icon name="upload" width={15} height={15} /> Restore backup
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="application/json,.json"
+              style={{ display: 'none' }}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void importData(file);
+                event.target.value = '';
+              }}
+            />
+            <button
+              className="btn ghost"
+              onClick={() => {
+                if (confirm('Replace everything with the sample data?')) resetDemo();
+              }}
+            >
+              Load sample data
+            </button>
+            <button
+              className="btn danger"
+              onClick={() => {
+                if (confirm('Delete every family, landmark and message on this device?')) clearAll();
+              }}
+            >
+              Start empty
+            </button>
+          </div>
+          {status ? (
+            <div className="banner ok" style={{ marginTop: 12 }}>
+              {status}
+            </div>
+          ) : null}
+          <p className="hint" style={{ marginTop: 12 }}>
+            {state.families.length} families · {state.spots.length} landmarks ·{' '}
+            {state.messages.length} messages
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}

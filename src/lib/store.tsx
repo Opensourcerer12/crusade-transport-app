@@ -1,0 +1,597 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from 'react';
+import { detectIntent } from './whatsapp';
+import { emptyState, seedState, uid } from './seed';
+import {
+  createEvent,
+  loadSyncMeta,
+  mergeStates,
+  normalise,
+  pullEvent,
+  pushState,
+  saveSyncMeta,
+  type SyncMeta,
+  type SyncStatus,
+} from './sync';
+import type {
+  AppState,
+  Attendance,
+  Family,
+  HomeState,
+  InboxMessage,
+  Intent,
+  MeetingSpot,
+  Member,
+  Settings,
+} from './types';
+
+const KEY = 'crusade-transport.v1';
+
+function load(): AppState {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return seedState();
+    const parsed = JSON.parse(raw) as Partial<AppState>;
+    if (!parsed || !Array.isArray(parsed.families)) return seedState();
+    const base = seedState();
+    return {
+      version: 1,
+      settings: { ...base.settings, ...(parsed.settings ?? {}) },
+      families: parsed.families,
+      spots: Array.isArray(parsed.spots) ? parsed.spots : [],
+      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+    };
+  } catch {
+    return seedState();
+  }
+}
+
+export interface PersonRow {
+  family: Family;
+  member: Member;
+}
+
+export interface SyncInfo {
+  code: string | null;
+  status: SyncStatus;
+  /** There are local changes that have not reached the server yet. */
+  pending: boolean;
+  lastSyncedAt?: number;
+  error: string;
+}
+
+interface Store {
+  state: AppState;
+  people: PersonRow[];
+  update: (mutator: (state: AppState) => AppState) => void;
+  updateSettings: (patch: Partial<Settings>) => void;
+  saveFamily: (family: Family) => void;
+  deleteFamily: (id: string) => void;
+  setAttendance: (familyId: string, memberId: string, attendance: Attendance) => void;
+  setHomeState: (familyId: string, memberId: string, homeState: HomeState) => void;
+  markEveryoneReady: () => void;
+  saveSpot: (spot: MeetingSpot) => void;
+  deleteSpot: (id: string) => void;
+  logMessage: (input: {
+    familyId: string;
+    memberId?: string;
+    text: string;
+    from?: string;
+  }) => InboxMessage | undefined;
+  undoMessage: (id: string) => void;
+  deleteMessage: (id: string) => void;
+  replaceState: (next: AppState) => void;
+  resetDemo: () => void;
+  clearAll: () => void;
+  sync: SyncInfo;
+  createSharedEvent: () => Promise<void>;
+  joinSharedEvent: (code: string) => Promise<void>;
+  leaveSharedEvent: () => void;
+  syncNow: () => Promise<void>;
+  now: number;
+}
+
+const StoreContext = createContext<Store | null>(null);
+
+function applyIntent(
+  family: Family,
+  memberId: string | undefined,
+  intent: Intent,
+): { members: Member[]; note: string } {
+  if (intent === 'unknown') {
+    return { members: family.members, note: 'Saved only — the message was unclear' };
+  }
+  const targets = memberId
+    ? family.members.filter((m) => m.id === memberId)
+    : family.members;
+  const members = family.members.map((m) => {
+    if (!targets.some((t) => t.id === m.id)) return m;
+    switch (intent) {
+      case 'arrived':
+        return { ...m, attendance: 'arrived' as Attendance };
+      case 'ready':
+        return { ...m, attendance: 'arrived' as Attendance, homeState: 'ready' as HomeState };
+      case 'going':
+        return m.attendance === 'arrived' ? m : { ...m, attendance: 'going' as Attendance };
+      case 'declined':
+        return { ...m, attendance: 'not_going' as Attendance };
+      default:
+        return m;
+    }
+  });
+  const names = targets.map((t) => t.name || 'Unnamed').join(', ');
+  const note =
+    intent === 'arrived'
+      ? `${names} marked as arrived`
+      : intent === 'ready'
+        ? `${names} marked ready to go home`
+        : intent === 'going'
+          ? `${names} marked as still coming`
+          : `${names} marked as not coming`;
+  return { members, note };
+}
+
+/**
+ * Keeps this device and a shared D1-backed roster in step.
+ *
+ * Local edits are always written to localStorage first, so the app is fully
+ * usable offline; the engine pushes a debounced copy when it can reach the
+ * server and pulls on an interval, merging rather than overwriting.
+ */
+function useSharedRoster(
+  state: AppState,
+  setState: Dispatch<SetStateAction<AppState>>,
+): {
+  sync: SyncInfo;
+  createSharedEvent: () => Promise<void>;
+  joinSharedEvent: (code: string) => Promise<void>;
+  leaveSharedEvent: () => void;
+  syncNow: () => Promise<void>;
+} {
+  const [meta, setMeta] = useState<SyncMeta | null>(() => loadSyncMeta());
+  const [status, setStatus] = useState<SyncStatus>(() => (loadSyncMeta() ? 'synced' : 'local'));
+  const [pending, setPending] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>(undefined);
+  const [error, setError] = useState('');
+
+  const metaRef = useRef<SyncMeta | null>(meta);
+  const stateRef = useRef(state);
+  const pushedRef = useRef('');
+  const pulledRef = useRef(false);
+  const inflightRef = useRef(false);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  const applyMeta = useCallback((next: SyncMeta | null) => {
+    metaRef.current = next;
+    setMeta(next);
+    saveSyncMeta(next);
+  }, []);
+
+  const pushNow = useCallback(async (): Promise<void> => {
+    const current = metaRef.current;
+    if (!current || inflightRef.current) return;
+
+    const snapshot = normalise(stateRef.current);
+    const serialized = JSON.stringify(snapshot);
+    if (serialized === pushedRef.current) {
+      setPending(false);
+      return;
+    }
+
+    inflightRef.current = true;
+    setStatus('syncing');
+    try {
+      const result = await pushState(current.code, current.revision, snapshot);
+      if (result.ok) {
+        pushedRef.current = serialized;
+        applyMeta({ ...current, revision: result.revision });
+        setStatus('synced');
+        setLastSyncedAt(Date.now());
+        setError('');
+        setPending(false);
+      } else {
+        const remote = normalise(result.state);
+        const merged = mergeStates(stateRef.current, result.state);
+        pushedRef.current = JSON.stringify(remote);
+        stateRef.current = merged;
+        setState(merged);
+        applyMeta({ ...current, revision: result.revision });
+        setStatus('synced');
+        setLastSyncedAt(Date.now());
+        setPending(JSON.stringify(merged) !== JSON.stringify(remote));
+      }
+    } catch (err) {
+      setStatus(navigator.onLine === false ? 'offline' : 'error');
+      setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
+      setPending(true);
+    } finally {
+      inflightRef.current = false;
+      if (JSON.stringify(normalise(stateRef.current)) !== pushedRef.current) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          void pushNow();
+        }, 1500);
+      }
+    }
+  }, [applyMeta, setState]);
+
+  const pullNow = useCallback(async (): Promise<boolean> => {
+    const current = metaRef.current;
+    if (!current) return false;
+    try {
+      const remote = await pullEvent(current.code);
+      const remoteJson = JSON.stringify(normalise(remote.state));
+      const merged = mergeStates(stateRef.current, remote.state);
+      pushedRef.current = remoteJson;
+      if (JSON.stringify(merged) !== JSON.stringify(normalise(stateRef.current))) {
+        stateRef.current = merged;
+        setState(merged);
+      }
+      applyMeta({ ...current, revision: Math.max(current.revision, remote.revision) });
+      setStatus('synced');
+      setLastSyncedAt(Date.now());
+      setError('');
+      return true;
+    } catch (err) {
+      setStatus(navigator.onLine === false ? 'offline' : 'error');
+      setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
+      return false;
+    }
+  }, [applyMeta, setState]);
+
+  const createSharedEvent = useCallback(async (): Promise<void> => {
+    setStatus('syncing');
+    setError('');
+    try {
+      const snapshot = normalise(stateRef.current);
+      const created = await createEvent(snapshot);
+      pushedRef.current = JSON.stringify(snapshot);
+      pulledRef.current = true;
+      applyMeta({ code: created.code, revision: created.revision });
+      setStatus('synced');
+      setLastSyncedAt(Date.now());
+      setPending(false);
+    } catch (err) {
+      setStatus('error');
+      setError(err instanceof Error ? err.message : 'Could not create a shared event.');
+    }
+  }, [applyMeta]);
+
+  const joinSharedEvent = useCallback(
+    async (raw: string): Promise<void> => {
+      const code = raw.trim().toUpperCase();
+      if (!/^[A-Z0-9]{6}$/.test(code)) {
+        setStatus('error');
+        setError('A code is 6 letters or numbers, like 7KQ4MP.');
+        return;
+      }
+      setStatus('syncing');
+      setError('');
+      try {
+        const remote = await pullEvent(code);
+        const remoteJson = JSON.stringify(normalise(remote.state));
+        const merged = mergeStates(stateRef.current, remote.state);
+        pushedRef.current = remoteJson;
+        stateRef.current = merged;
+        setState(merged);
+        pulledRef.current = true;
+        applyMeta({ code, revision: remote.revision });
+        setStatus('synced');
+        setLastSyncedAt(Date.now());
+        setPending(JSON.stringify(merged) !== remoteJson);
+      } catch (err) {
+        setStatus('error');
+        setError(err instanceof Error ? err.message : 'Could not open that shared event.');
+      }
+    },
+    [applyMeta, setState],
+  );
+
+  const leaveSharedEvent = useCallback((): void => {
+    applyMeta(null);
+    pulledRef.current = false;
+    pushedRef.current = '';
+    setStatus('local');
+    setPending(false);
+    setError('');
+    setLastSyncedAt(undefined);
+  }, [applyMeta]);
+
+  const syncNow = useCallback(async (): Promise<void> => {
+    await pullNow();
+    await pushNow();
+  }, [pullNow, pushNow]);
+
+  // Debounced push after any local edit.
+  useEffect(() => {
+    stateRef.current = state;
+    if (!metaRef.current || !pulledRef.current) return;
+
+    const serialized = JSON.stringify(normalise(state));
+    if (serialized === pushedRef.current) {
+      setPending(false);
+      return;
+    }
+
+    setPending(true);
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      void pushNow();
+    }, 1200);
+    return () => window.clearTimeout(timerRef.current);
+  }, [state, pushNow]);
+
+  // Pull once when a code is set, then poll while the tab is visible.
+  const code = meta?.code ?? null;
+  useEffect(() => {
+    if (!code) {
+      pulledRef.current = false;
+      pushedRef.current = '';
+      return;
+    }
+
+    let cancelled = false;
+    const first = async () => {
+      const ok = await pullNow();
+      if (cancelled || !ok) return;
+      pulledRef.current = true;
+      await pushNow();
+    };
+    void first();
+
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void pullNow();
+      }
+    }, 15_000);
+
+    const onOnline = () => {
+      void (async () => {
+        const ok = await pullNow();
+        if (ok) pulledRef.current = true;
+        await pushNow();
+      })();
+    };
+
+    window.addEventListener('online', onOnline);
+    return () => {
+      cancelled = true;
+      window.clearInterval(poll);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [code, pullNow, pushNow]);
+
+  const sync = useMemo<SyncInfo>(
+    () => ({
+      code: meta?.code ?? null,
+      status,
+      pending,
+      lastSyncedAt,
+      error,
+    }),
+    [meta, status, pending, lastSyncedAt, error],
+  );
+
+  return { sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow };
+}
+
+export function StoreProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<AppState>(() => load());
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(state));
+    } catch {
+      /* storage can be full or blocked; the app keeps working in memory */
+    }
+  }, [state]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const roster = useSharedRoster(state, setState);
+
+  // Removed households and landmarks stay in storage as tombstones so the
+  // deletion survives a merge with another device, but never reach the screens.
+  const visible = useMemo<AppState>(
+    () => ({
+      ...state,
+      families: state.families.filter((family) => !family.removed),
+      spots: state.spots.filter((spot) => !spot.removed),
+    }),
+    [state],
+  );
+
+  const store = useMemo<Store>(() => {
+    const update = (mutator: (current: AppState) => AppState) => setState(mutator);
+
+    return {
+      state: visible,
+      now,
+      people: visible.families.flatMap((family) =>
+        family.members.map((member) => ({ family, member })),
+      ),
+      update,
+      updateSettings: (patch) =>
+        setState((current) => ({
+          ...current,
+          settings: { ...current.settings, ...patch, updatedAt: Date.now() },
+        })),
+      saveFamily: (family) =>
+        setState((current) => {
+          const next: Family = { ...family, updatedAt: Date.now(), removed: false };
+          const exists = current.families.some((f) => f.id === family.id);
+          return {
+            ...current,
+            families: exists
+              ? current.families.map((f) => (f.id === family.id ? next : f))
+              : [next, ...current.families],
+          };
+        }),
+      deleteFamily: (id) =>
+        setState((current) => ({
+          ...current,
+          families: current.families.map((f) =>
+            f.id === id ? { ...f, removed: true, updatedAt: Date.now() } : f,
+          ),
+        })),
+      setAttendance: (familyId, memberId, attendance) =>
+        setState((current) => ({
+          ...current,
+          families: current.families.map((f) =>
+            f.id !== familyId
+              ? f
+              : {
+                  ...f,
+                  updatedAt: Date.now(),
+                  members: f.members.map((m) =>
+                    m.id === memberId
+                      ? {
+                          ...m,
+                          attendance,
+                          homeState: attendance === 'not_going' ? 'pending' : m.homeState,
+                        }
+                      : m,
+                  ),
+                },
+          ),
+        })),
+      setHomeState: (familyId, memberId, homeState) =>
+        setState((current) => ({
+          ...current,
+          families: current.families.map((f) =>
+            f.id !== familyId
+              ? f
+              : {
+                  ...f,
+                  updatedAt: Date.now(),
+                  members: f.members.map((m) =>
+                    m.id === memberId ? { ...m, homeState } : m,
+                  ),
+                },
+          ),
+        })),
+      markEveryoneReady: () =>
+        setState((current) => ({
+          ...current,
+          families: current.families.map((f) => ({
+            ...f,
+            updatedAt: Date.now(),
+            members: f.members.map((m) =>
+              m.attendance === 'arrived' || m.attendance === 'going'
+                ? { ...m, attendance: 'arrived' as Attendance, homeState: 'ready' as HomeState }
+                : m,
+            ),
+          })),
+        })),
+      saveSpot: (spot) =>
+        setState((current) => {
+          const next: MeetingSpot = { ...spot, updatedAt: Date.now(), removed: false };
+          const exists = current.spots.some((s) => s.id === spot.id);
+          return {
+            ...current,
+            spots: exists
+              ? current.spots.map((s) => (s.id === spot.id ? next : s))
+              : [...current.spots, next],
+          };
+        }),
+      deleteSpot: (id) =>
+        setState((current) => ({
+          ...current,
+          spots: current.spots.map((s) =>
+            s.id === id ? { ...s, removed: true, updatedAt: Date.now() } : s,
+          ),
+        })),
+      logMessage: (input) => {
+        const family = visible.families.find((f) => f.id === input.familyId);
+        if (!family) return undefined;
+        const intent = detectIntent(input.text);
+        const { members, note } = applyIntent(family, input.memberId, intent);
+        const message: InboxMessage = {
+          id: uid(),
+          at: new Date().toISOString(),
+          from: input.from?.trim() || family.phone,
+          text: input.text.trim(),
+          intent,
+          familyId: family.id,
+          memberId: input.memberId,
+          note,
+          before: family.members,
+        };
+        setState((current) => ({
+          ...current,
+          families: current.families.map((f) =>
+            f.id === family.id ? { ...f, members, updatedAt: Date.now() } : f,
+          ),
+          messages: [message, ...current.messages],
+        }));
+        return message;
+      },
+      undoMessage: (id) =>
+        setState((current) => {
+          const message = current.messages.find((m) => m.id === id);
+          if (!message?.before) return current;
+          const before = message.before;
+          return {
+            ...current,
+            families: current.families.map((f) =>
+              f.id === message.familyId
+                ? { ...f, members: before, updatedAt: Date.now() }
+                : f,
+            ),
+            messages: current.messages.filter((m) => m.id !== id),
+          };
+        }),
+      deleteMessage: (id) =>
+        setState((current) => ({
+          ...current,
+          messages: current.messages.filter((m) => m.id !== id),
+        })),
+      replaceState: (next) => setState(next),
+      resetDemo: () => setState(seedState()),
+      clearAll: () => setState(emptyState()),
+      sync: roster.sync,
+      createSharedEvent: roster.createSharedEvent,
+      joinSharedEvent: roster.joinSharedEvent,
+      leaveSharedEvent: roster.leaveSharedEvent,
+      syncNow: roster.syncNow,
+    };
+  }, [visible, now, roster]);
+
+  return <StoreContext.Provider value={store}>{children}</StoreContext.Provider>;
+}
+
+export function useStore(): Store {
+  const value = useContext(StoreContext);
+  if (!value) throw new Error('useStore must be used inside StoreProvider');
+  return value;
+}
+
+export function countsOf(state: AppState) {
+  const people = state.families.flatMap((f) => f.members);
+  return {
+    families: state.families.length,
+    people: people.length,
+    going: people.filter((p) => p.attendance === 'going').length,
+    arrived: people.filter((p) => p.attendance === 'arrived').length,
+    ready: people.filter((p) => p.homeState === 'ready').length,
+    invited: people.filter((p) => p.attendance === 'invited').length,
+    notGoing: people.filter((p) => p.attendance === 'not_going').length,
+    maybe: people.filter((p) => p.attendance === 'maybe').length,
+    pendingAnswers: people.filter((p) => p.attendance === 'invited' || p.attendance === 'maybe')
+      .length,
+  };
+}
