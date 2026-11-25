@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { mapUrl, familyPos } from '../lib/geo';
 import { planRides, rideSheet, type RideMode } from '../lib/rides';
 import { useStore } from '../lib/store';
+import type { Family, Member } from '../lib/types';
 import { CopyButton, Empty, Segmented, Stat } from './ui';
 import { Icon } from './Icons';
 
@@ -13,6 +14,21 @@ export default function Rides() {
     () => planRides(mode, state.families, state.settings, state.spots),
     [mode, state.families, state.settings, state.spots],
   );
+
+  // People still at the venue who have not said they are ready, built with a
+  // plain loop: Array#flatMap does not exist on Chromium 66 (EMUI 9).
+  const pendingHome = useMemo(() => {
+    const rows: { family: Family; member: Member }[] = [];
+    if (mode !== 'home') return rows;
+    for (const family of state.families) {
+      for (const member of family.members) {
+        if (member.attendance === 'arrived' && member.homeState === 'pending') {
+          rows.push({ family, member });
+        }
+      }
+    }
+    return rows;
+  }, [mode, state.families]);
 
   const excluded = state.families.filter((f) => f.ownTransport);
   const notReady = state.families.filter(
@@ -265,13 +281,7 @@ export default function Rides() {
               )
             ) : (
               <div className="stack" style={{ gap: 6 }}>
-                {state.families
-                  .flatMap((family) =>
-                    family.members
-                      .filter((m) => m.attendance === 'arrived' && m.homeState === 'pending')
-                      .map((member) => ({ family, member })),
-                  )
-                  .map(({ family, member }) => (
+                {pendingHome.map(({ family, member }) => (
                     <div className="rider" key={`${family.id}-${member.id}`}>
                       <span className="who">{member.name}</span>
                       <span className="addr">{family.name}</span>

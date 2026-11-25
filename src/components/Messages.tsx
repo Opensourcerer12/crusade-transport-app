@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useStore } from '../lib/store';
+import { useNow, useStore } from '../lib/store';
 import { detectIntent } from '../lib/whatsapp';
 import { IntentPill, timeAgo, Empty } from './ui';
 import { Icon } from './Icons';
@@ -12,7 +12,8 @@ const SAMPLES = [
 ];
 
 export default function Messages() {
-  const { state, now, logMessage, undoMessage, deleteMessage } = useStore();
+  const { state, logMessage, undoMessage, deleteMessage } = useStore();
+  const now = useNow();
   const [familyId, setFamilyId] = useState(state.families[0]?.id ?? '');
   const [memberId, setMemberId] = useState('');
   const [text, setText] = useState('');

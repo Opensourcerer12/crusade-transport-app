@@ -6,6 +6,17 @@
     <meta name="theme-color" content="#0f3d33" />
     <meta name="description" content="Crusade Transport — track families, attendance, meet-up points and shared rides." />
     <link rel="manifest" href="/manifest.json" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <script>
+      /* Chromium 66 (EMUI 9) predates both of these, and React or our own code
+         can reach them. A classic script runs before the module, so it is first. */
+      if (!window.queueMicrotask) {
+        window.queueMicrotask = function (callback) {
+          Promise.resolve().then(callback);
+        };
+      }
+      if (!window.globalThis) window.globalThis = window;
+    </script>
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <title>Crusade Transport</title>

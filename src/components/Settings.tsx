@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { useStore } from '../lib/store';
+import { useNow, useStore } from '../lib/store';
 import { CopyButton, LocateButton, timeAgo } from './ui';
 import { Icon } from './Icons';
 import type { AppState } from '../lib/types';
@@ -23,7 +23,6 @@ function SyncLine({ sync, now }: { sync: SyncInfo; now: number }) {
 export default function SettingsScreen() {
   const {
     state,
-    now,
     updateSettings,
     replaceState,
     resetDemo,
@@ -34,6 +33,7 @@ export default function SettingsScreen() {
     leaveSharedEvent,
     syncNow,
   } = useStore();
+  const now = useNow();
   const fileRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState('');
   const [joinCode, setJoinCode] = useState('');

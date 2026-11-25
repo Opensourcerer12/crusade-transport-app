@@ -16,7 +16,9 @@
   --blue-soft: #e6eef7;
   --violet: #5b4a86;
   --radius: 14px;
-  --shadow: 0 1px 2px rgba(18, 24, 27, 0.05), 0 14px 30px -24px rgba(18, 24, 27, 0.5);
+  /* Two cheap shadows instead of one wide blur: much less for a low-end GPU
+     to paint under every card while scrolling. */
+  --shadow: 0 1px 2px rgba(18, 24, 27, 0.06), 0 3px 8px -6px rgba(18, 24, 27, 0.35);
 }
 
 * {
@@ -198,9 +200,10 @@ button {
   align-items: center;
   gap: 16px;
   padding: 18px 26px;
-  background: rgba(255, 255, 255, 0.82);
+  /* No backdrop blur: Chromium 66 cannot do it, and the compositing cost is not
+     worth it on a cheap phone. A near-opaque bar reads the same. */
+  background: rgba(255, 255, 255, 0.97);
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(8px);
   position: sticky;
   top: 0;
   z-index: 20;
@@ -720,6 +723,12 @@ table.table {
 
 .overlay {
   position: fixed;
+  /* `inset` needs Chromium 87; the four sides keep the sheet full-screen before
+     that (an ignored `inset` would leave the overlay sized to its content). */
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   background: rgba(10, 22, 19, 0.42);
   display: flex;
@@ -731,15 +740,19 @@ table.table {
 
 .sheet {
   background: var(--paper);
+  /* `min()` needs Chromium 79; the plain pair keeps the sheet usable before it. */
+  width: 100%;
+  max-width: 700px;
   width: min(700px, 100%);
   max-height: 92vh;
   display: flex;
   flex-direction: column;
   border-radius: 16px 16px 0 0;
-  box-shadow: 0 -10px 60px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.22);
 }
 
 .sheet.wide {
+  max-width: 860px;
   width: min(860px, 100%);
 }
 
@@ -1131,6 +1144,8 @@ table.table {
     right: 0;
     bottom: 0;
     background: #0d2b24;
+    /* env() arrived in Chromium 69; the plain padding covers EMUI 9. */
+    padding: 6px;
     padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
     overflow-x: auto;
     z-index: 60;
@@ -1214,4 +1229,131 @@ table.table {
   background: var(--accent-soft);
   color: var(--accent);
   user-select: all;
+}
+
+/* ---------- older engines: EMUI 9 (Chromium 66) ---------- */
+
+/* Flex `gap` only works from Chromium 84. main.tsx measures it once and sets
+   .no-flex-gap, so these margins apply only on phones that need them; grid
+   layouts keep using `gap`, which Chromium 66 already supports. Spacing is a
+   little coarser than the gap values (inline gaps cannot be read), but every
+   screen keeps its breathing room. */
+.no-flex-gap .sidebar > * + * {
+  margin-top: 22px;
+}
+
+.no-flex-gap .sidebar > .sidebar-foot {
+  margin-top: auto;
+}
+
+.no-flex-gap .stack > * + * {
+  margin-top: 16px;
+}
+
+.no-flex-gap .nav > * + *,
+.no-flex-gap .steps > * + *,
+.no-flex-gap .stat > * + *,
+.no-flex-gap .cell-person > * + * {
+  margin-top: 2px;
+}
+
+.no-flex-gap .field > * + * {
+  margin-top: 5px;
+}
+
+.no-flex-gap .sheet-body > * + * {
+  margin-top: 16px;
+}
+
+.no-flex-gap .ride-body > * + * {
+  margin-top: 7px;
+}
+
+.no-flex-gap .message > * + * {
+  margin-top: 6px;
+}
+
+.no-flex-gap .mobile-nav button svg {
+  margin-bottom: 3px;
+}
+
+.no-flex-gap .card-body[style*='flex'] > * + * {
+  margin-top: 10px;
+}
+
+.no-flex-gap .brand > * + *,
+.no-flex-gap .nav-item > * + * {
+  margin-left: 11px;
+}
+
+.no-flex-gap .topbar > * + * {
+  margin-left: 16px;
+}
+
+.no-flex-gap .btn > * + * {
+  margin-left: 7px;
+}
+
+.no-flex-gap .pill > * + * {
+  margin-left: 5px;
+}
+
+.no-flex-gap .chip > * + * {
+  margin-left: 6px;
+}
+
+.no-flex-gap .check > * + * {
+  margin-left: 8px;
+}
+
+.no-flex-gap .sheet-foot > * + *,
+.no-flex-gap .step > * + *,
+.no-flex-gap .banner > * + *,
+.no-flex-gap .ride-head > * + *,
+.no-flex-gap .rider > * + *,
+.no-flex-gap .toolbar > * + * {
+  margin-left: 10px;
+}
+
+.no-flex-gap .sheet-head > * + *,
+.no-flex-gap .card-head > * + * {
+  margin-left: 12px;
+}
+
+.no-flex-gap .card-head > .seg,
+.no-flex-gap .rider > .seats,
+.no-flex-gap .step > button {
+  margin-left: auto;
+}
+
+.no-flex-gap .row > * + *,
+.no-flex-gap .topbar-actions > * + *,
+.no-flex-gap .route > * + *,
+.no-flex-gap .locate > * + *,
+.no-flex-gap .message-top > * + * {
+  margin-left: 8px;
+}
+
+.no-flex-gap .map-legend > * + * {
+  margin-left: 14px;
+}
+
+.no-flex-gap .seg > * + *,
+.no-flex-gap .mobile-nav > * + * {
+  margin-left: 2px;
+}
+
+/* Wrapped rows also need space between their lines. */
+.no-flex-gap .row > *,
+.no-flex-gap .topbar-actions > *,
+.no-flex-gap .card-head > *,
+.no-flex-gap .ride-head > *,
+.no-flex-gap .route > *,
+.no-flex-gap .rider > *,
+.no-flex-gap .map-legend > *,
+.no-flex-gap .toolbar > *,
+.no-flex-gap .message-top > *,
+.no-flex-gap .locate > *,
+.no-flex-gap .seg > * {
+  margin-bottom: 4px;
 }

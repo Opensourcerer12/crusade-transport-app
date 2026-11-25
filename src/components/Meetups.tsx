@@ -7,6 +7,7 @@ import {
   type Cluster,
   type LatLng,
 } from '../lib/geo';
+import { cloneRecord } from '../lib/clone';
 import { newSpot } from '../lib/seed';
 import { useStore } from '../lib/store';
 import type { MeetingSpot } from '../lib/types';
@@ -239,7 +240,7 @@ export default function Meetups() {
                             ) : null}
                             <button
                               className="btn sm ghost"
-                              onClick={() => setEditingSpot(structuredClone(spot))}
+                              onClick={() => setEditingSpot(cloneRecord(spot))}
                             >
                               Edit
                             </button>

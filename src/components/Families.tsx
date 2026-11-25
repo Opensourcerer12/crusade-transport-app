@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { cloneRecord } from '../lib/clone';
 import { mapUrl } from '../lib/geo';
 import { newFamily, newMember } from '../lib/seed';
 import { useStore } from '../lib/store';
@@ -152,7 +153,7 @@ export default function Families() {
                       className="btn sm"
                       onClick={() => {
                         setError('');
-                        setEditing(structuredClone(family));
+                        setEditing(cloneRecord(family));
                       }}
                     >
                       Edit

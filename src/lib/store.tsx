@@ -110,10 +110,28 @@ interface Store {
   joinSharedEvent: (code: string) => Promise<void>;
   leaveSharedEvent: () => void;
   syncNow: () => Promise<void>;
-  now: number;
 }
 
 const StoreContext = createContext<Store | null>(null);
+
+const NowContext = createContext(Date.now());
+
+/**
+ * The clock lives apart from the roster. Ticking once a minute re-renders only
+ * the two screens that show relative times, not every list on the phone.
+ */
+export function NowProvider({ children }: { children: ReactNode }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <NowContext.Provider value={now}>{children}</NowContext.Provider>;
+}
+
+export function useNow(): number {
+  return useContext(NowContext);
+}
 
 function applyIntent(
   family: Family,
@@ -243,6 +261,15 @@ function useSharedRoster(
     if (!current) return false;
     try {
       const remote = await pullEvent(current.code);
+      // A poll usually finds the revision it left behind. Merging and
+      // re-serialising the whole roster every 15 seconds is wasted work on a
+      // slow phone, so only do it when the server actually moved.
+      if (pushedRef.current && remote.revision === current.revision) {
+        setStatus('synced');
+        setLastSyncedAt(Date.now());
+        setError('');
+        return true;
+      }
       const remoteJson = JSON.stringify(normalise(remote.state));
       const merged = mergeStates(stateRef.current, remote.state);
       pushedRef.current = remoteJson;
@@ -409,12 +436,16 @@ function useSharedRoster(
     [meta, status, pending, lastSyncedAt, error, notice],
   );
 
-  return { sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow };
+  // One stable object, so a sync status change does not hand every screen a new
+  // store and re-render the whole app.
+  return useMemo(
+    () => ({ sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow }),
+    [sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow],
+  );
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AppState>(() => load());
-  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     try {
@@ -423,11 +454,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       /* storage can be full or blocked; the app keeps working in memory */
     }
   }, [state]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const roster = useSharedRoster(state, setState);
 
@@ -445,12 +471,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const store = useMemo<Store>(() => {
     const update = (mutator: (current: AppState) => AppState) => setState(mutator);
 
+    const people: PersonRow[] = [];
+    for (const family of visible.families) {
+      for (const member of family.members) people.push({ family, member });
+    }
+
     return {
       state: visible,
-      now,
-      people: visible.families.flatMap((family) =>
-        family.members.map((member) => ({ family, member })),
-      ),
+      people,
       update,
       updateSettings: (patch) =>
         setState((current) => ({
@@ -624,7 +652,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       leaveSharedEvent: roster.leaveSharedEvent,
       syncNow: roster.syncNow,
     };
-  }, [visible, now, roster]);
+  }, [visible, roster]);
 
   return <StoreContext.Provider value={store}>{children}</StoreContext.Provider>;
 }
@@ -635,18 +663,37 @@ export function useStore(): Store {
   return value;
 }
 
+/** One pass over everyone, rather than eight passes over a flattened copy. */
 export function countsOf(state: AppState) {
-  const people = state.families.flatMap((f) => f.members);
+  let people = 0;
+  let going = 0;
+  let arrived = 0;
+  let ready = 0;
+  let invited = 0;
+  let notGoing = 0;
+  let maybe = 0;
+
+  for (const family of state.families) {
+    for (const member of family.members) {
+      people += 1;
+      if (member.attendance === 'going') going += 1;
+      else if (member.attendance === 'arrived') arrived += 1;
+      else if (member.attendance === 'invited') invited += 1;
+      else if (member.attendance === 'not_going') notGoing += 1;
+      else if (member.attendance === 'maybe') maybe += 1;
+      if (member.homeState === 'ready') ready += 1;
+    }
+  }
+
   return {
     families: state.families.length,
-    people: people.length,
-    going: people.filter((p) => p.attendance === 'going').length,
-    arrived: people.filter((p) => p.attendance === 'arrived').length,
-    ready: people.filter((p) => p.homeState === 'ready').length,
-    invited: people.filter((p) => p.attendance === 'invited').length,
-    notGoing: people.filter((p) => p.attendance === 'not_going').length,
-    maybe: people.filter((p) => p.attendance === 'maybe').length,
-    pendingAnswers: people.filter((p) => p.attendance === 'invited' || p.attendance === 'maybe')
-      .length,
+    people,
+    going,
+    arrived,
+    ready,
+    invited,
+    notGoing,
+    maybe,
+    pendingAnswers: invited + maybe,
   };
 }
