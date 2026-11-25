@@ -85,6 +85,8 @@ export interface SyncInfo {
   notice: string;
   /** This account's role on the shared event, or null on a device-only list. */
   role: Role | null;
+  /** The device holds a code this account has not claimed yet. */
+  needsClaim: boolean;
 }
 
 interface Store {
@@ -113,6 +115,8 @@ interface Store {
   sync: SyncInfo;
   createSharedEvent: () => Promise<void>;
   joinSharedEvent: (code: string) => Promise<void>;
+  /** Claims the code this device already holds, after the user confirms. */
+  claimSharedEvent: () => Promise<void>;
   leaveSharedEvent: () => void;
   syncNow: () => Promise<void>;
 }
@@ -190,6 +194,8 @@ function useSharedRoster(
   sync: SyncInfo;
   createSharedEvent: () => Promise<void>;
   joinSharedEvent: (code: string) => Promise<void>;
+  /** Claims the code this device already holds, after the user confirms. */
+  claimSharedEvent: () => Promise<void>;
   leaveSharedEvent: () => void;
   syncNow: () => Promise<void>;
 } {
@@ -199,6 +205,7 @@ function useSharedRoster(
   const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>(undefined);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [needsClaim, setNeedsClaim] = useState(false);
 
   const metaRef = useRef<SyncMeta | null>(meta);
   const stateRef = useRef(state);
@@ -247,6 +254,7 @@ function useSharedRoster(
         setPending(JSON.stringify(merged) !== JSON.stringify(remote));
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 403) setNeedsClaim(true);
       setStatus(navigator.onLine === false ? 'offline' : 'error');
       setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
       setPending(true);
@@ -265,17 +273,7 @@ function useSharedRoster(
     const current = metaRef.current;
     if (!current) return false;
     try {
-      let remote;
-      try {
-        remote = await pullEvent(current.code);
-      } catch (err) {
-        if (!(err instanceof ApiError) || err.status !== 403) throw err;
-        // The account is not on this event yet — a roster made before accounts
-        // existed, for instance. Claim it and read again.
-        const joined = await joinEvent(current.code);
-        applyMeta({ ...current, role: joined.role });
-        remote = await pullEvent(current.code);
-      }
+      const remote = await pullEvent(current.code);
       // A poll usually finds the revision it left behind. Merging and
       // re-serialising the whole roster every 15 seconds is wasted work on a
       // slow phone, so only do it when the server actually moved.
@@ -298,6 +296,15 @@ function useSharedRoster(
       setError('');
       return true;
     } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        // Claiming is deliberately explicit. The first person to claim an
+        // unclaimed code becomes its admin, so that must never happen as a
+        // background side effect of a poll.
+        setNeedsClaim(true);
+        setStatus('error');
+        setError(`This account has not claimed ${current.code} yet.`);
+        return false;
+      }
       setStatus(navigator.onLine === false ? 'offline' : 'error');
       setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
       return false;
@@ -354,11 +361,21 @@ function useSharedRoster(
         setStatus('synced');
         setLastSyncedAt(Date.now());
         setPending(!sampleOnly && JSON.stringify(merged) !== remoteJson);
-        if (sampleOnly) {
-          setNotice(
-            'Joined. The sample households on this device were not added to the shared roster — you are looking at the real list now.',
+        setNeedsClaim(false);
+        const notes: string[] = [];
+        if (joined.claimed) {
+          notes.push(
+            joined.role === 'admin'
+              ? `You claimed ${code}, so you are its admin.`
+              : `Joined ${code} as a user.`,
           );
         }
+        if (sampleOnly) {
+          notes.push(
+            'The sample households on this device were not added to the shared roster — you are looking at the real list now.',
+          );
+        }
+        setNotice(notes.join(' '));
       } catch (err) {
         setStatus('error');
         setError(err instanceof Error ? err.message : 'Could not open that shared event.');
@@ -366,6 +383,29 @@ function useSharedRoster(
     },
     [applyMeta, setState],
   );
+
+  const claimSharedEvent = useCallback(async (): Promise<void> => {
+    const current = metaRef.current;
+    if (!current) return;
+    setStatus('syncing');
+    setError('');
+    try {
+      const joined = await joinEvent(current.code);
+      applyMeta({ ...current, role: joined.role });
+      setNeedsClaim(false);
+      setNotice(
+        joined.claimed
+          ? joined.role === 'admin'
+            ? `You claimed ${current.code}, so you are its admin.`
+            : `You joined ${current.code} as a user.`
+          : `Back on ${current.code}.`,
+      );
+      await pullNow();
+    } catch (err) {
+      setStatus('error');
+      setError(err instanceof Error ? err.message : 'Could not claim that code.');
+    }
+  }, [applyMeta, pullNow]);
 
   const leaveSharedEvent = useCallback((): void => {
     applyMeta(null);
@@ -375,6 +415,7 @@ function useSharedRoster(
     setPending(false);
     setError('');
     setNotice('');
+    setNeedsClaim(false);
     setLastSyncedAt(undefined);
   }, [applyMeta]);
 
@@ -382,6 +423,15 @@ function useSharedRoster(
     await pullNow();
     await pushNow();
   }, [pullNow, pushNow]);
+
+  // Signing in, out or up changes who may read this code, so re-check at once.
+  useEffect(() => {
+    const onAuthChange = () => {
+      void syncNow();
+    };
+    window.addEventListener('crusade-transport.auth-changed', onAuthChange);
+    return () => window.removeEventListener('crusade-transport.auth-changed', onAuthChange);
+  }, [syncNow]);
 
   // Debounced push after any local edit.
   useEffect(() => {
@@ -451,15 +501,23 @@ function useSharedRoster(
       error,
       notice,
       role: meta?.role ?? null,
+      needsClaim,
     }),
-    [meta, status, pending, lastSyncedAt, error, notice],
+    [meta, status, pending, lastSyncedAt, error, notice, needsClaim],
   );
 
   // One stable object, so a sync status change does not hand every screen a new
   // store and re-render the whole app.
   return useMemo(
-    () => ({ sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow }),
-    [sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow],
+    () => ({
+      sync,
+      createSharedEvent,
+      joinSharedEvent,
+      claimSharedEvent,
+      leaveSharedEvent,
+      syncNow,
+    }),
+    [sync, createSharedEvent, joinSharedEvent, claimSharedEvent, leaveSharedEvent, syncNow],
   );
 }
 
@@ -668,6 +726,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       sync: roster.sync,
       createSharedEvent: roster.createSharedEvent,
       joinSharedEvent: roster.joinSharedEvent,
+      claimSharedEvent: roster.claimSharedEvent,
       leaveSharedEvent: roster.leaveSharedEvent,
       syncNow: roster.syncNow,
     };

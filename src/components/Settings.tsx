@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { listMembers, setMemberRole, useAuth, type EventMember } from '../lib/auth';
+import {
+  listMembers,
+  revokeMember,
+  setMemberRole,
+  useAuth,
+  type EventMember,
+} from '../lib/auth';
 import { useNow, useStore } from '../lib/store';
 import { CopyButton, LocateButton, timeAgo } from './ui';
 import { Icon } from './Icons';
@@ -31,6 +37,7 @@ export default function SettingsScreen() {
     sync,
     createSharedEvent,
     joinSharedEvent,
+    claimSharedEvent,
     leaveSharedEvent,
     syncNow,
   } = useStore();
@@ -41,6 +48,25 @@ export default function SettingsScreen() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState('');
   const [joinCode, setJoinCode] = useState('');
+
+  const claim = () => {
+    if (!sync.code) return;
+    if (
+      !confirm(
+        `Claim ${sync.code}?\n\nIf nobody has claimed this code yet, you become its admin and can manage access for everyone on it.`,
+      )
+    ) {
+      return;
+    }
+    void claimSharedEvent();
+  };
+
+  const join = () => {
+    if (!confirm(`Join ${joinCode}?\n\nIf nobody has claimed this code yet, you become its admin.`)) {
+      return;
+    }
+    void joinSharedEvent(joinCode);
+  };
 
   const exportData = () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
@@ -111,6 +137,20 @@ export default function SettingsScreen() {
         <div className="card-body">
           {sync.code ? (
             <div className="stack" style={{ gap: 10 }}>
+              {sync.needsClaim ? (
+                <div className="banner warn">
+                  <div>
+                    <strong>This account has not claimed {sync.code} yet.</strong>
+                    <p className="hint" style={{ marginTop: 4 }}>
+                      Claiming is the step that gives you access. If nobody has claimed this code
+                      yet, you become its admin and can manage access for everyone on it.
+                    </p>
+                    <button className="btn sm primary" style={{ marginTop: 8 }} onClick={claim}>
+                      Claim code {sync.code}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               <div className="row" style={{ alignItems: 'center', gap: 8 }}>
                 <span className="event-code">{sync.code}</span>
                 <CopyButton text={sync.code} label="Copy code" />
@@ -154,6 +194,9 @@ export default function SettingsScreen() {
                 </button>
               </div>
               <p className="hint">You get a 6-character code to type on your other devices.</p>
+              <p className="hint">
+                If nobody has claimed a code yet, the first person to join it becomes its admin.
+              </p>
               <div className="field">
                 <label htmlFor="join-code">Join a shared event</label>
                 <div className="row" style={{ gap: 6 }}>
@@ -173,7 +216,7 @@ export default function SettingsScreen() {
                   />
                   <button
                     className="btn"
-                    onClick={() => void joinSharedEvent(joinCode)}
+                    onClick={join}
                     disabled={sync.status === 'syncing' || joinCode.length !== 6}
                   >
                     Join
@@ -455,6 +498,19 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code]);
 
+  const revoke = async (member: EventMember) => {
+    if (!confirm(`Remove ${member.name} from this event? They lose access to the roster.`)) return;
+    setBusyId(member.userId);
+    try {
+      await revokeMember(code, member.userId);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove that person.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
   const change = async (member: EventMember) => {
     const next = member.role === 'admin' ? 'member' : 'admin';
     setBusyId(member.userId);
@@ -504,6 +560,15 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
               >
                 {member.role === 'admin' ? 'Make user' : 'Make admin'}
               </button>
+              {member.userId !== currentUserId ? (
+                <button
+                  className="btn sm danger"
+                  disabled={busyId === member.userId}
+                  onClick={() => void revoke(member)}
+                >
+                  Remove
+                </button>
+              ) : null}
             </div>
           ))}
           {members.length === 0 && !error ? <p className="hint">Loading…</p> : null}

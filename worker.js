@@ -17,6 +17,16 @@ const SESSION_DAYS = 30;
 // Workers rejects PBKDF2 above 100,000 iterations, so this is the platform
 // maximum. The hash never leaves D1 and each salt is unique per account.
 const PASSWORD_ITERATIONS = 100_000;
+
+// Hashing is deliberately expensive, so guesses are counted before any hashing
+// happens. Windows are short for sign-in (brute force) and long for sign-up
+// (account spam), and the email counter is cleared by a correct password.
+const LOGIN_WINDOW_MS = 10 * 60_000;
+const LOGIN_ATTEMPTS_PER_IP = 20;
+const LOGIN_ATTEMPTS_PER_EMAIL = 5;
+const REGISTER_WINDOW_MS = 60 * 60_000;
+const REGISTER_ATTEMPTS_PER_IP = 10;
+
 const encoder = new TextEncoder();
 
 /**
@@ -157,6 +167,15 @@ async function ensureSchema(db) {
        )`,
     )
     .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS auth_attempts (
+         key TEXT PRIMARY KEY,
+         window_start INTEGER NOT NULL,
+         count INTEGER NOT NULL
+       )`,
+    )
+    .run();
 }
 
 async function issueSession(db, userId) {
@@ -203,9 +222,87 @@ function membership(db, code, userId) {
     .first();
 }
 
+function clientIp(request) {
+  const direct = request.headers.get('CF-Connecting-IP');
+  if (direct) return direct;
+  const forwarded = request.headers.get('X-Forwarded-For');
+  return forwarded ? forwarded.split(',')[0].trim() : 'unknown';
+}
+
+/**
+ * Fixed-window counter in D1. The upsert is one atomic statement, so two parallel
+ * attempts cannot both open a fresh window; the read afterwards can only see a
+ * higher count, which makes the limit stricter rather than looser.
+ */
+async function noteAttempt(db, key, windowMs) {
+  const now = Date.now();
+  await db
+    .prepare(
+      `INSERT INTO auth_attempts (key, window_start, count) VALUES (?, ?, 1)
+       ON CONFLICT(key) DO UPDATE SET
+         count = CASE
+           WHEN excluded.window_start - auth_attempts.window_start >= ? THEN 1
+           ELSE auth_attempts.count + 1
+         END,
+         window_start = CASE
+           WHEN excluded.window_start - auth_attempts.window_start >= ? THEN excluded.window_start
+           ELSE auth_attempts.window_start
+         END`,
+    )
+    .bind(key, now, windowMs, windowMs)
+    .run();
+
+  const row = await db
+    .prepare('SELECT window_start, count FROM auth_attempts WHERE key = ?')
+    .bind(key)
+    .first();
+  const windowStart = row?.window_start ?? now;
+  if (windowStart === now) {
+    // First attempt of a new window: drop counters nobody has touched in days.
+    await db
+      .prepare('DELETE FROM auth_attempts WHERE window_start < ?')
+      .bind(now - 2 * 24 * 60 * 60 * 1000)
+      .run();
+  }
+  return { count: row?.count ?? 1, windowStart };
+}
+
+/** Returns a 429 response when any of the counters is over its limit. */
+async function rateLimit(db, checks) {
+  for (const check of checks) {
+    const state = await noteAttempt(db, check.key, check.windowMs);
+    if (state.count > check.limit) {
+      const retryAfter = Math.max(
+        1,
+        Math.ceil((state.windowStart + check.windowMs - Date.now()) / 1000),
+      );
+      return new Response(JSON.stringify({ error: check.message }), {
+        status: 429,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'retry-after': String(retryAfter),
+        },
+      });
+    }
+  }
+  return null;
+}
+
 /* ---------- accounts ---------- */
 
 async function register(request, db) {
+  // Counted before parsing or hashing: a burst of sign-ups must not cost CPU.
+  const limited = await rateLimit(db, [
+    {
+      key: `register:ip:${clientIp(request)}`,
+      windowMs: REGISTER_WINDOW_MS,
+      limit: REGISTER_ATTEMPTS_PER_IP,
+      message: 'Too many accounts created from this network. Try again later.',
+    },
+  ]);
+  if (limited) return limited;
+
   const body = await request.json().catch(() => null);
   const email = normaliseEmail(body?.email);
   const name = String(body?.name ?? '').trim();
@@ -236,6 +333,25 @@ async function login(request, db) {
   const body = await request.json().catch(() => null);
   const email = normaliseEmail(body?.email);
   const password = String(body?.password ?? '');
+
+  // Both counters are checked before PBKDF2 runs, so guessing costs the
+  // attacker wall-clock time without costing us processor time.
+  const limited = await rateLimit(db, [
+    {
+      key: `login:ip:${clientIp(request)}`,
+      windowMs: LOGIN_WINDOW_MS,
+      limit: LOGIN_ATTEMPTS_PER_IP,
+      message: 'Too many sign-in attempts from this network. Wait a few minutes and try again.',
+    },
+    {
+      key: `login:email:${email || 'blank'}`,
+      windowMs: LOGIN_WINDOW_MS,
+      limit: LOGIN_ATTEMPTS_PER_EMAIL,
+      message: 'Too many tries for this email. Wait a few minutes and try again.',
+    },
+  ]);
+  if (limited) return limited;
+
   const row = await db
     .prepare('SELECT id, email, name, salt, hash FROM users WHERE email = ?')
     .bind(email)
@@ -243,6 +359,12 @@ async function login(request, db) {
   const wrong = json({ error: 'Email or password is not right.' }, 401);
   if (!row) return wrong;
   if (!sameSecret(await hashPassword(password, row.salt), row.hash)) return wrong;
+  // The right password clears the per-email counter, so a mistyped password
+  // cannot lock the real owner out for the rest of the window.
+  await db
+    .prepare('DELETE FROM auth_attempts WHERE key = ?')
+    .bind(`login:email:${email}`)
+    .run();
   const token = await issueSession(db, row.id);
   return json({ token, user: { id: row.id, email: row.email, name: row.name } });
 }
@@ -309,10 +431,11 @@ async function joinEvent(db, code, user) {
   if (!event) return json({ error: 'No shared roster with that code.' }, 404);
 
   const mine = await membership(db, code, user.id);
-  if (mine) return json({ code, role: mine.role });
+  if (mine) return json({ code, role: mine.role, claimed: false });
 
   // A code nobody has claimed — every roster made before accounts existed — makes
-  // its first member the admin, so those events keep working.
+  // its first claimer the admin. The app asks before calling this, so that is
+  // never a silent promotion in the background.
   const count = await db
     .prepare('SELECT COUNT(*) AS total FROM event_members WHERE code = ?')
     .bind(code)
@@ -322,7 +445,7 @@ async function joinEvent(db, code, user) {
     .prepare('INSERT INTO event_members (code, user_id, role, joined_at) VALUES (?, ?, ?, ?)')
     .bind(code, user.id, role, new Date().toISOString())
     .run();
-  return json({ code, role });
+  return json({ code, role, claimed: true });
 }
 
 async function writeEvent(request, db, code) {
@@ -432,6 +555,32 @@ async function setMemberRole(request, db, code, userId, actorRole) {
   return json({ ok: true, role });
 }
 
+async function removeMember(db, code, userId, actorId, actorRole) {
+  if (actorRole !== 'admin') {
+    return json({ error: 'Only an admin can change who has access.' }, 403);
+  }
+  const target = await membership(db, code, userId);
+  if (!target) return json({ error: 'That person is not on this event.' }, 404);
+
+  // An admin cannot remove the other last admin, but may step out themselves:
+  // that leaves the event unclaimed, so the next person to claim it runs it.
+  if (target.role === 'admin' && userId !== actorId) {
+    const admins = await db
+      .prepare("SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND role = 'admin'")
+      .bind(code)
+      .first();
+    if ((admins?.total ?? 0) <= 1) {
+      return json({ error: 'Keep at least one admin on the event.' }, 400);
+    }
+  }
+
+  await db
+    .prepare('DELETE FROM event_members WHERE code = ? AND user_id = ?')
+    .bind(code, userId)
+    .run();
+  return json({ ok: true });
+}
+
 /* ---------- routing ---------- */
 
 async function handle(request, url, env, user) {
@@ -465,6 +614,7 @@ async function handle(request, url, env, user) {
       return json({ error: 'Method not allowed' }, 405);
     }
     if (method === 'PATCH') return setMemberRole(request, db, code, targetId, mine.role);
+    if (method === 'DELETE') return removeMember(db, code, targetId, user.id, mine.role);
     return json({ error: 'Method not allowed' }, 405);
   }
 

@@ -172,15 +172,15 @@ export async function pullEvent(
  * Joining is what gives this account access: the server records the membership
  * (and makes the first member of an unclaimed code its admin).
  */
-export async function joinEvent(code: string): Promise<{ role: Role }> {
-  const body = await request<{ role?: Role; error?: string }>(
+export async function joinEvent(code: string): Promise<{ role: Role; claimed: boolean }> {
+  const body = await request<{ role?: Role; claimed?: boolean; error?: string }>(
     `/api/event/${encodeURIComponent(code)}/join`,
     { method: 'POST' },
   );
   if (body?.role !== 'admin' && body?.role !== 'member') {
     throw new Error(body?.error ?? 'Could not join that shared event.');
   }
-  return { role: body.role };
+  return { role: body.role, claimed: body.claimed === true };
 }
 
 export type PushResult =

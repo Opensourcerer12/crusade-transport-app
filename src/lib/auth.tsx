@@ -42,6 +42,9 @@ export function saveSession(session: Session | null): void {
   } catch {
     /* storage blocked: the session lasts until the app is closed */
   }
+  // The sync engine listens for this, so a different account is checked against
+  // the shared roster immediately instead of at the next poll.
+  window.dispatchEvent(new Event('crusade-transport.auth-changed'));
 }
 
 export function authHeaders(): Record<string, string> {
@@ -120,6 +123,17 @@ export async function setMemberRole(code: string, userId: string, role: Role): P
     { role },
     'PATCH',
   );
+}
+
+export async function revokeMember(code: string, userId: string): Promise<void> {
+  const response = await fetch(
+    `${API_BASE}/api/event/${encodeURIComponent(code)}/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE', headers: authHeaders(), cache: 'no-store' },
+  );
+  const data = (await response.json().catch(() => null)) as { error?: string } | null;
+  if (!response.ok) {
+    throw new ApiError(data?.error ?? 'Could not remove that person.', response.status);
+  }
 }
 
 interface AuthState {
