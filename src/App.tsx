@@ -6,7 +6,9 @@ import Meetups from './components/Meetups';
 import Messages from './components/Messages';
 import Rides from './components/Rides';
 import SettingsScreen from './components/Settings';
+import SignIn from './components/SignIn';
 import { Icon, type IconName } from './components/Icons';
+import { useAuth } from './lib/auth';
 import { countsOf, useStore } from './lib/store';
 import type { TabId } from './lib/types';
 
@@ -23,6 +25,7 @@ const NAV: { id: TabId; label: string; short: string; icon: IconName }[] = [
 export default function App() {
   const [tab, setTab] = useState<TabId>('overview');
   const { state, sync } = useStore();
+  const { session } = useAuth();
   const counts = countsOf(state);
 
   useEffect(() => {
@@ -47,6 +50,10 @@ export default function App() {
     messages: { title: 'WhatsApp log', sub: 'Messages that update the list for you' },
     settings: { title: 'Settings', sub: 'Function, venue, ride rules and your data' },
   };
+
+  // The roster lives on the server, so nothing is shown until an account is
+  // signed in. The local copy is already loaded, ready to sync.
+  if (!session) return <SignIn />;
 
   return (
     <div className="app">

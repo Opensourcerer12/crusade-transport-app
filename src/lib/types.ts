@@ -1,3 +1,6 @@
+/** What an account may do on an event: admins run it, members work the roster. */
+export type Role = 'admin' | 'member';
+
 export type Attendance = 'invited' | 'going' | 'maybe' | 'not_going' | 'arrived';
 export type HomeState = 'pending' | 'ready' | 'collected';
 

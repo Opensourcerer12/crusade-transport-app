@@ -1231,6 +1231,102 @@ table.table {
   user-select: all;
 }
 
+/* ---------- accounts ---------- */
+
+.auth {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--paper);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.auth-card .brand {
+  padding: 0;
+}
+
+.auth-card .brand-text span {
+  color: var(--ink-3);
+}
+
+.auth-card h1 {
+  font-size: 21px;
+  margin-bottom: 4px;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Grouped settings a member may read but not change. */
+.fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.fieldset[disabled] .card {
+  opacity: 0.7;
+}
+
+.access-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.access-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.access-row:last-child {
+  border-bottom: 0;
+}
+
+.access-row .cell-person {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Keep the spacing on phones without flex `gap` (EMUI 9). */
+.no-flex-gap .auth-card > * + * {
+  margin-top: 16px;
+}
+
+.no-flex-gap .auth-form > * + *,
+.no-flex-gap .fieldset > * + * {
+  margin-top: 14px;
+}
+
+.no-flex-gap .access-row > * + * {
+  margin-left: 10px;
+}
+
 /* ---------- older engines: EMUI 9 (Chromium 66) ---------- */
 
 /* Flex `gap` only works from Chromium 84. main.tsx measures it once and sets

@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { listMembers, setMemberRole, useAuth, type EventMember } from '../lib/auth';
 import { useNow, useStore } from '../lib/store';
 import { CopyButton, LocateButton, timeAgo } from './ui';
 import { Icon } from './Icons';
@@ -34,6 +35,9 @@ export default function SettingsScreen() {
     syncNow,
   } = useStore();
   const now = useNow();
+  const { user, signOut } = useAuth();
+  // A member still works the roster; only an admin changes how it is set up.
+  const canManage = sync.role !== 'member';
   const fileRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState('');
   const [joinCode, setJoinCode] = useState('');
@@ -76,6 +80,24 @@ export default function SettingsScreen() {
 
   return (
     <div className="stack">
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h2>Your account</h2>
+            <p className="card-sub">
+              {user?.name} · {user?.email}
+              {sync.code
+                ? ` · ${sync.role === 'admin' ? 'Admin' : sync.role === 'member' ? 'User' : 'No access yet'}`
+                : ''}
+            </p>
+          </div>
+          <span className="spacer" />
+          <button className="btn sm ghost" onClick={() => void signOut()}>
+            Sign out
+          </button>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-head">
           <div>
@@ -170,9 +192,20 @@ export default function SettingsScreen() {
               {sync.error}
             </div>
           ) : null}
+          {sync.code && sync.role === 'member' ? (
+            <p className="hint" style={{ marginTop: 12 }}>
+              You are a user on this event: you can update attendance and log messages. An admin
+              controls settings, clearing the roster and who has access.
+            </p>
+          ) : null}
         </div>
       </div>
 
+      {sync.code && sync.role === 'admin' ? (
+        <AccessCard code={sync.code} currentUserId={user?.id ?? ''} />
+      ) : null}
+
+      <fieldset className="fieldset" disabled={!canManage}>
       <div className="card">
         <div className="card-head">
           <div>
@@ -323,6 +356,8 @@ export default function SettingsScreen() {
         </div>
       </div>
 
+      </fieldset>
+
       <div className="card">
         <div className="card-head">
           <div>
@@ -353,6 +388,7 @@ export default function SettingsScreen() {
             />
             <button
               className="btn ghost"
+              disabled={!canManage}
               onClick={() => {
                 if (
                   confirm(
@@ -369,6 +405,7 @@ export default function SettingsScreen() {
             </button>
             <button
               className="btn danger"
+              disabled={!canManage}
               onClick={() => {
                 if (
                   confirm(
@@ -393,6 +430,83 @@ export default function SettingsScreen() {
             {state.families.length} families · {state.spots.length} landmarks ·{' '}
             {state.messages.length} messages
           </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AccessCard({ code, currentUserId }: { code: string; currentUserId: string }) {
+  const [members, setMembers] = useState<EventMember[]>([]);
+  const [error, setError] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  const load = async () => {
+    try {
+      setMembers(await listMembers(code));
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not read who has access.');
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [code]);
+
+  const change = async (member: EventMember) => {
+    const next = member.role === 'admin' ? 'member' : 'admin';
+    setBusyId(member.userId);
+    try {
+      await setMemberRole(code, member.userId, next);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change that role.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h2>Who has access</h2>
+          <p className="card-sub">
+            Admins can change settings, clear the roster and appoint other admins. Users can work
+            the list.
+          </p>
+        </div>
+      </div>
+      <div className="card-body">
+        {error ? <div className="banner warn">{error}</div> : null}
+        <div className="access-list">
+          {members.map((member) => (
+            <div className="access-row" key={member.userId}>
+              <div className="cell-person">
+                <strong>
+                  {member.name}
+                  {member.userId === currentUserId ? ' (you)' : ''}
+                </strong>
+                <span className="cell-sub">{member.email}</span>
+              </div>
+              <span className={`pill ${member.role === 'admin' ? 'going' : 'muted'}`}>
+                {member.role === 'admin' ? 'Admin' : 'User'}
+              </span>
+              <button
+                className="btn sm ghost"
+                disabled={
+                  busyId === member.userId ||
+                  (member.userId === currentUserId && member.role === 'admin')
+                }
+                onClick={() => void change(member)}
+              >
+                {member.role === 'admin' ? 'Make user' : 'Make admin'}
+              </button>
+            </div>
+          ))}
+          {members.length === 0 && !error ? <p className="hint">Loading…</p> : null}
         </div>
       </div>
     </div>

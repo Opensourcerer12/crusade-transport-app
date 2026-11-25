@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { AuthProvider } from './lib/auth';
 import { NowProvider, StoreProvider } from './lib/store';
 import './styles.css';
 
@@ -21,11 +22,13 @@ document.documentElement.classList.toggle('no-flex-gap', !hasFlexGap);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <NowProvider>
-      <StoreProvider>
-        <App />
-      </StoreProvider>
-    </NowProvider>
+    <AuthProvider>
+      <NowProvider>
+        <StoreProvider>
+          <App />
+        </StoreProvider>
+      </NowProvider>
+    </AuthProvider>
   </StrictMode>,
 );
 

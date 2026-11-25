@@ -1,18 +1,14 @@
-import type { AppState, Family, MeetingSpot } from './types';
+import { API_BASE, ApiError } from './api';
+import { authHeaders } from './auth';
+import type { AppState, Family, MeetingSpot, Role } from './types';
 
 const META_KEY = 'crusade-transport.sync.v1';
-
-/**
- * Where the shared roster lives. Empty on the website, where the API shares its
- * origin; the installed Android app serves its own bundled files from
- * https://localhost, so it is built (mode `capacitor`) with the public
- * deployment URL set and calls that instead.
- */
-const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '');
 
 export interface SyncMeta {
   code: string;
   revision: number;
+  /** This account's role on the event, once it has joined. */
+  role?: Role;
 }
 
 export type SyncStatus = 'local' | 'syncing' | 'synced' | 'offline' | 'error';
@@ -23,7 +19,11 @@ export function loadSyncMeta(): SyncMeta | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SyncMeta>;
     if (!parsed?.code || typeof parsed.revision !== 'number') return null;
-    return { code: parsed.code, revision: parsed.revision };
+    return {
+      code: parsed.code,
+      revision: parsed.revision,
+      role: parsed.role === 'admin' || parsed.role === 'member' ? parsed.role : undefined,
+    };
   } catch {
     return null;
   }
@@ -125,23 +125,24 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { 'content-type': 'application/json', ...authHeaders(), ...(init?.headers ?? {}) },
     cache: 'no-store',
   });
 
-  const body = (await response.json().catch(() => null)) as
-    | (T & { error?: string })
-    | null;
+  const body = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
 
-  if (!response.ok && !body) {
-    throw new Error(`The shared roster could not be reached (${response.status}).`);
+  if (!response.ok) {
+    throw new ApiError(
+      body?.error ?? `The shared roster could not be reached (${response.status}).`,
+      response.status,
+    );
   }
   return body as T;
 }
 
 export async function createEvent(
   state: AppState,
-): Promise<{ code: string; revision: number }> {
+): Promise<{ code: string; revision: number; role: Role }> {
   const body = await request<{ code?: string; revision?: number; error?: string }>(
     '/api/event',
     { method: 'POST', body: JSON.stringify({ state: normalise(state) }) },
@@ -149,7 +150,8 @@ export async function createEvent(
   if (!body?.code || typeof body.revision !== 'number') {
     throw new Error(body?.error ?? 'Could not create a shared event.');
   }
-  return { code: body.code, revision: body.revision };
+  // Whoever creates an event is its admin, so the app can unlock admin controls.
+  return { code: body.code, revision: body.revision, role: 'admin' };
 }
 
 export async function pullEvent(
@@ -166,6 +168,21 @@ export async function pullEvent(
   return { revision: body.revision, state: body.state };
 }
 
+/**
+ * Joining is what gives this account access: the server records the membership
+ * (and makes the first member of an unclaimed code its admin).
+ */
+export async function joinEvent(code: string): Promise<{ role: Role }> {
+  const body = await request<{ role?: Role; error?: string }>(
+    `/api/event/${encodeURIComponent(code)}/join`,
+    { method: 'POST' },
+  );
+  if (body?.role !== 'admin' && body?.role !== 'member') {
+    throw new Error(body?.error ?? 'Could not join that shared event.');
+  }
+  return { role: body.role };
+}
+
 export type PushResult =
   | { ok: true; revision: number }
   | { ok: false; revision: number; state: AppState };
@@ -177,7 +194,7 @@ export async function pushState(
 ): Promise<PushResult> {
   const response = await fetch(`${API_BASE}/api/event/${encodeURIComponent(code)}`, {
     method: 'PUT',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ baseRevision, state: normalise(state) }),
     cache: 'no-store',
   });
@@ -195,7 +212,10 @@ export async function pushState(
     return { ok: false, revision: body.revision, state: body.state };
   }
   if (!response.ok || typeof body?.revision !== 'number') {
-    throw new Error(body?.error ?? `Could not save to the shared roster (${response.status}).`);
+    throw new ApiError(
+      body?.error ?? `Could not save to the shared roster (${response.status}).`,
+      response.status,
+    );
   }
   return { ok: true, revision: body.revision };
 }

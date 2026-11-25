@@ -12,8 +12,10 @@ import {
 } from 'react';
 import { detectIntent } from './whatsapp';
 import { emptyState, isSampleRoster, seedState, uid } from './seed';
+import { ApiError } from './api';
 import {
   createEvent,
+  joinEvent,
   loadSyncMeta,
   mergeStates,
   normalise,
@@ -32,6 +34,7 @@ import type {
   Intent,
   MeetingSpot,
   Member,
+  Role,
   Settings,
 } from './types';
 
@@ -80,6 +83,8 @@ export interface SyncInfo {
   error: string;
   /** Something worth saying about the last join, e.g. sample data set aside. */
   notice: string;
+  /** This account's role on the shared event, or null on a device-only list. */
+  role: Role | null;
 }
 
 interface Store {
@@ -260,7 +265,17 @@ function useSharedRoster(
     const current = metaRef.current;
     if (!current) return false;
     try {
-      const remote = await pullEvent(current.code);
+      let remote;
+      try {
+        remote = await pullEvent(current.code);
+      } catch (err) {
+        if (!(err instanceof ApiError) || err.status !== 403) throw err;
+        // The account is not on this event yet — a roster made before accounts
+        // existed, for instance. Claim it and read again.
+        const joined = await joinEvent(current.code);
+        applyMeta({ ...current, role: joined.role });
+        remote = await pullEvent(current.code);
+      }
       // A poll usually finds the revision it left behind. Merging and
       // re-serialising the whole roster every 15 seconds is wasted work on a
       // slow phone, so only do it when the server actually moved.
@@ -298,7 +313,7 @@ function useSharedRoster(
       const created = await createEvent(snapshot);
       pushedRef.current = JSON.stringify(snapshot);
       pulledRef.current = true;
-      applyMeta({ code: created.code, revision: created.revision });
+      applyMeta({ code: created.code, revision: created.revision, role: created.role });
       setStatus('synced');
       setLastSyncedAt(Date.now());
       setPending(false);
@@ -323,6 +338,9 @@ function useSharedRoster(
         // A phone that only holds the sample households must not push them into
         // the real roster, so joining replaces that demo instead of merging it.
         const sampleOnly = isSampleRoster(stateRef.current);
+        // Joining is a server call: it is what gives this account access, and it
+        // reports the role the app should offer admin controls for.
+        const joined = await joinEvent(code);
         const remote = await pullEvent(code);
         const remoteJson = JSON.stringify(normalise(remote.state));
         const merged = sampleOnly
@@ -332,7 +350,7 @@ function useSharedRoster(
         stateRef.current = merged;
         setState(merged);
         pulledRef.current = true;
-        applyMeta({ code, revision: remote.revision });
+        applyMeta({ code, revision: remote.revision, role: joined.role });
         setStatus('synced');
         setLastSyncedAt(Date.now());
         setPending(!sampleOnly && JSON.stringify(merged) !== remoteJson);
@@ -432,6 +450,7 @@ function useSharedRoster(
       lastSyncedAt,
       error,
       notice,
+      role: meta?.role ?? null,
     }),
     [meta, status, pending, lastSyncedAt, error, notice],
   );

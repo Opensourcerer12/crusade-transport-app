@@ -4,10 +4,20 @@
  * The app shell is a static single-page build served from the assets binding.
  * `/api/*` is the shared roster: one JSON document per event code in D1, with a
  * revision number so two devices cannot silently overwrite each other.
+ *
+ * Every roster call now needs a signed-in account (a bearer token from
+ * `/api/auth/login`), and each account holds a role on each event it has joined:
+ * `admin` manages access, `member` works the roster. Accounts and roles live in
+ * D1 so they survive redeployments, and every device stays offline-first.
  */
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_STATE_BYTES = 900_000;
+const SESSION_DAYS = 30;
+// Workers rejects PBKDF2 above 100,000 iterations, so this is the platform
+// maximum. The hash never leaves D1 and each salt is unique per account.
+const PASSWORD_ITERATIONS = 100_000;
+const encoder = new TextEncoder();
 
 /**
  * The installed Android app runs from its own bundled files, so its requests
@@ -15,6 +25,16 @@ const MAX_STATE_BYTES = 900_000;
  * no Origin header for these calls and needs nothing here.
  */
 const APP_ORIGINS = new Set(['https://localhost', 'http://localhost', 'capacitor://localhost']);
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
 
 function withCors(response, request) {
   const origin = request.headers.get('Origin');
@@ -34,22 +54,51 @@ function preflight(request) {
     status: 204,
     headers: {
       'access-control-allow-origin': origin,
-      'access-control-allow-methods': 'GET, POST, PUT, OPTIONS',
-      'access-control-allow-headers': 'content-type',
+      'access-control-allow-methods': 'GET, POST, PUT, PATCH, OPTIONS',
+      'access-control-allow-headers': 'content-type, authorization',
       'access-control-max-age': '86400',
       vary: 'Origin',
     },
   });
 }
 
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    },
-  });
+/* ---------- small helpers ---------- */
+
+const hex = (buffer) =>
+  [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+
+function unhex(value) {
+  const out = new Uint8Array(value.length / 2);
+  for (let i = 0; i < out.length; i += 1) out[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+async function sha256(value) {
+  return hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+}
+
+/** PBKDF2-SHA256, which Web Crypto provides inside a Worker. */
+async function hashPassword(password, salt) {
+  const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, [
+    'deriveBits',
+  ]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: unhex(salt), iterations: PASSWORD_ITERATIONS, hash: 'SHA-256' },
+    key,
+    256,
+  );
+  return hex(bits);
+}
+
+function sameSecret(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function randomHex(bytes) {
+  return hex(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
 function randomCode() {
@@ -58,6 +107,11 @@ function randomCode() {
   for (const byte of bytes) code += CODE_ALPHABET[byte % CODE_ALPHABET.length];
   return code;
 }
+
+const normaliseEmail = (value) => String(value ?? '').trim().toLowerCase();
+const validEmail = (value) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value);
+
+/* ---------- storage ---------- */
 
 async function ensureSchema(db) {
   await db
@@ -70,7 +124,138 @@ async function ensureSchema(db) {
        )`,
     )
     .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS users (
+         id TEXT PRIMARY KEY,
+         email TEXT NOT NULL UNIQUE,
+         name TEXT NOT NULL,
+         salt TEXT NOT NULL,
+         hash TEXT NOT NULL,
+         created_at TEXT NOT NULL
+       )`,
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS sessions (
+         token TEXT PRIMARY KEY,
+         user_id TEXT NOT NULL,
+         created_at TEXT NOT NULL,
+         expires_at TEXT NOT NULL
+       )`,
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS event_members (
+         code TEXT NOT NULL,
+         user_id TEXT NOT NULL,
+         role TEXT NOT NULL,
+         joined_at TEXT NOT NULL,
+         PRIMARY KEY (code, user_id)
+       )`,
+    )
+    .run();
 }
+
+async function issueSession(db, userId) {
+  const token = randomHex(32);
+  const now = new Date();
+  const expires = new Date(now.getTime() + SESSION_DAYS * 24 * 60 * 60 * 1000);
+  await db
+    .prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
+    .bind(await sha256(token), userId, now.toISOString(), expires.toISOString())
+    .run();
+  return token;
+}
+
+function bearerToken(request) {
+  const header = request.headers.get('Authorization') ?? '';
+  const match = header.match(/^Bearer\s+(\S+)$/i);
+  return match ? match[1] : '';
+}
+
+async function currentUser(request, db) {
+  const token = bearerToken(request);
+  if (!token) return null;
+  const hashed = await sha256(token);
+  const row = await db
+    .prepare(
+      `SELECT s.expires_at, u.id, u.email, u.name
+         FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token = ?`,
+    )
+    .bind(hashed)
+    .first();
+  if (!row) return null;
+  if (Date.parse(row.expires_at) < Date.now()) {
+    await db.prepare('DELETE FROM sessions WHERE token = ?').bind(hashed).run();
+    return null;
+  }
+  return { id: row.id, email: row.email, name: row.name };
+}
+
+function membership(db, code, userId) {
+  return db
+    .prepare('SELECT role FROM event_members WHERE code = ? AND user_id = ?')
+    .bind(code, userId)
+    .first();
+}
+
+/* ---------- accounts ---------- */
+
+async function register(request, db) {
+  const body = await request.json().catch(() => null);
+  const email = normaliseEmail(body?.email);
+  const name = String(body?.name ?? '').trim();
+  const password = String(body?.password ?? '');
+  if (!validEmail(email)) return json({ error: 'Enter a valid email address.' }, 400);
+  if (name.length < 2) return json({ error: 'Enter your name.' }, 400);
+  if (password.length < 8) {
+    return json({ error: 'Use at least 8 characters for the password.' }, 400);
+  }
+
+  const existing = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
+  if (existing) {
+    return json({ error: 'That email already has an account. Sign in instead.' }, 409);
+  }
+
+  const id = crypto.randomUUID();
+  const salt = randomHex(16);
+  const hash = await hashPassword(password, salt);
+  await db
+    .prepare('INSERT INTO users (id, email, name, salt, hash, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(id, email, name, salt, hash, new Date().toISOString())
+    .run();
+  const token = await issueSession(db, id);
+  return json({ token, user: { id, email, name } }, 201);
+}
+
+async function login(request, db) {
+  const body = await request.json().catch(() => null);
+  const email = normaliseEmail(body?.email);
+  const password = String(body?.password ?? '');
+  const row = await db
+    .prepare('SELECT id, email, name, salt, hash FROM users WHERE email = ?')
+    .bind(email)
+    .first();
+  const wrong = json({ error: 'Email or password is not right.' }, 401);
+  if (!row) return wrong;
+  if (!sameSecret(await hashPassword(password, row.salt), row.hash)) return wrong;
+  const token = await issueSession(db, row.id);
+  return json({ token, user: { id: row.id, email: row.email, name: row.name } });
+}
+
+async function logout(request, db) {
+  const token = bearerToken(request);
+  if (token) {
+    await db.prepare('DELETE FROM sessions WHERE token = ?').bind(await sha256(token)).run();
+  }
+  return json({ ok: true });
+}
+
+/* ---------- shared rosters ---------- */
 
 function invalidState(state) {
   return !state || typeof state !== 'object' || !Array.isArray(state.families);
@@ -90,7 +275,7 @@ async function readEvent(db, code) {
   });
 }
 
-async function createEvent(request, db) {
+async function createEvent(request, db, user) {
   const body = await request.json().catch(() => null);
   const state = body?.state;
   if (invalidState(state)) return json({ error: 'Send a roster to share.' }, 400);
@@ -103,17 +288,41 @@ async function createEvent(request, db) {
     const code = randomCode();
     try {
       await db
-        .prepare(
-          'INSERT INTO events (code, revision, state, updated_at) VALUES (?, 1, ?, ?)',
-        )
+        .prepare('INSERT INTO events (code, revision, state, updated_at) VALUES (?, 1, ?, ?)')
         .bind(code, payload, new Date().toISOString())
         .run();
-      return json({ code, revision: 1 });
+      // Whoever creates an event runs it, so this account starts as its admin.
+      await db
+        .prepare('INSERT INTO event_members (code, user_id, role, joined_at) VALUES (?, ?, ?, ?)')
+        .bind(code, user.id, 'admin', new Date().toISOString())
+        .run();
+      return json({ code, revision: 1, role: 'admin' });
     } catch (error) {
       if (attempt === 4) throw error;
     }
   }
   return json({ error: 'Could not create a code. Try again.' }, 500);
+}
+
+async function joinEvent(db, code, user) {
+  const event = await db.prepare('SELECT code FROM events WHERE code = ?').bind(code).first();
+  if (!event) return json({ error: 'No shared roster with that code.' }, 404);
+
+  const mine = await membership(db, code, user.id);
+  if (mine) return json({ code, role: mine.role });
+
+  // A code nobody has claimed — every roster made before accounts existed — makes
+  // its first member the admin, so those events keep working.
+  const count = await db
+    .prepare('SELECT COUNT(*) AS total FROM event_members WHERE code = ?')
+    .bind(code)
+    .first();
+  const role = (count?.total ?? 0) === 0 ? 'admin' : 'member';
+  await db
+    .prepare('INSERT INTO event_members (code, user_id, role, joined_at) VALUES (?, ?, ?, ?)')
+    .bind(code, user.id, role, new Date().toISOString())
+    .run();
+  return json({ code, role });
 }
 
 async function writeEvent(request, db, code) {
@@ -172,22 +381,106 @@ async function writeEvent(request, db, code) {
   return json({ revision: baseRevision + 1, updatedAt: new Date().toISOString() });
 }
 
-async function handle(request, url, env) {
-  const db = env.DB;
-  await ensureSchema(db);
+async function listMembers(db, code) {
+  const rows = await db
+    .prepare(
+      `SELECT m.user_id, m.role, m.joined_at, u.name, u.email
+         FROM event_members m JOIN users u ON u.id = m.user_id
+        WHERE m.code = ?
+        ORDER BY CASE m.role WHEN 'admin' THEN 0 ELSE 1 END, u.name`,
+    )
+    .bind(code)
+    .all();
+  return json({
+    members: (rows.results ?? []).map((row) => ({
+      userId: row.user_id,
+      name: row.name,
+      email: row.email,
+      role: row.role,
+      joinedAt: row.joined_at,
+    })),
+  });
+}
 
+async function setMemberRole(request, db, code, userId, actorRole) {
+  if (actorRole !== 'admin') {
+    return json({ error: 'Only an admin can change who has access.' }, 403);
+  }
+  const body = await request.json().catch(() => null);
+  const role = body?.role;
+  if (role !== 'admin' && role !== 'member') {
+    return json({ error: 'Role must be admin or member.' }, 400);
+  }
+
+  const target = await membership(db, code, userId);
+  if (!target) return json({ error: 'That person is not on this event.' }, 404);
+
+  if (role === 'member' && target.role === 'admin') {
+    const admins = await db
+      .prepare("SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND role = 'admin'")
+      .bind(code)
+      .first();
+    if ((admins?.total ?? 0) <= 1) {
+      return json({ error: 'Keep at least one admin on the event.' }, 400);
+    }
+  }
+
+  await db
+    .prepare('UPDATE event_members SET role = ? WHERE code = ? AND user_id = ?')
+    .bind(role, code, userId)
+    .run();
+  return json({ ok: true, role });
+}
+
+/* ---------- routing ---------- */
+
+async function handle(request, url, env, user) {
+  const db = env.DB;
   const path = url.pathname.replace(/\/+$/, '');
+  const method = request.method;
+
+  if (path === '/api/auth/register' && method === 'POST') return register(request, db);
+  if (path === '/api/auth/login' && method === 'POST') return login(request, db);
+  if (path === '/api/auth/logout' && method === 'POST') return logout(request, db);
+  if (path === '/api/auth/me' && method === 'GET') {
+    return user ? json({ user }) : json({ error: 'Sign in first.' }, 401);
+  }
+
+  // Everything below needs a signed-in account.
+  if (!user) return json({ error: 'Sign in to use the shared roster.' }, 401);
 
   if (path === '/api/event') {
-    if (request.method === 'POST') return createEvent(request, db);
+    if (method === 'POST') return createEvent(request, db, user);
     return json({ error: 'Method not allowed' }, 405);
+  }
+
+  const membersMatch = path.match(/^\/api\/event\/([A-Za-z0-9]{6})\/members(?:\/([A-Za-z0-9-]{1,64}))?$/);
+  if (membersMatch) {
+    const code = membersMatch[1].toUpperCase();
+    const mine = await membership(db, code, user.id);
+    if (!mine) return json({ error: 'Join this code first.' }, 403);
+    const targetId = membersMatch[2];
+    if (!targetId) {
+      if (method === 'GET') return listMembers(db, code);
+      return json({ error: 'Method not allowed' }, 405);
+    }
+    if (method === 'PATCH') return setMemberRole(request, db, code, targetId, mine.role);
+    return json({ error: 'Method not allowed' }, 405);
+  }
+
+  const joinMatch = path.match(/^\/api\/event\/([A-Za-z0-9]{6})\/join$/);
+  if (joinMatch) {
+    if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    return joinEvent(db, joinMatch[1].toUpperCase(), user);
   }
 
   const match = path.match(/^\/api\/event\/([A-Za-z0-9]{6})$/);
   if (match) {
     const code = match[1].toUpperCase();
-    if (request.method === 'GET') return readEvent(db, code);
-    if (request.method === 'PUT') return writeEvent(request, db, code);
+    const mine = await membership(db, code, user.id);
+    if (!mine) return json({ error: 'Join this code first.' }, 403);
+    if (method === 'GET') return readEvent(db, code);
+    if (method === 'PUT') return writeEvent(request, db, code);
     return json({ error: 'Method not allowed' }, 405);
   }
 
@@ -203,7 +496,9 @@ export default {
       return withCors(json({ error: 'Sharing is not set up on this deployment.' }, 503), request);
     }
     try {
-      return withCors(await handle(request, url, env), request);
+      await ensureSchema(env.DB);
+      const user = await currentUser(request, env.DB);
+      return withCors(await handle(request, url, env, user), request);
     } catch (error) {
       return withCors(
         json(
