@@ -243,6 +243,31 @@ export function seedState(): AppState {
   };
 }
 
+/**
+ * The households in the sample roster, by name and phone. A device that holds
+ * nothing but these is still showing the demo, so joining a shared event
+ * replaces them instead of pushing them into everyone else's roster.
+ */
+const SAMPLE_HOUSEHOLDS: [string, string][] = [
+  ['Adeyemi family', '+234 803 111 2233'],
+  ['Okafor family', '+234 806 442 8871'],
+  ['Balogun family', '+234 810 993 4410'],
+  ['Nwosu family', '+234 802 776 1120'],
+  ['Adeboye family', '+234 805 331 7788'],
+  ['Eze family', '+234 807 220 6654'],
+  ['Salami family', '+234 809 887 3345'],
+  ['Okonkwo family', '+234 703 445 9901'],
+  ['Ibrahim family', '+234 815 660 2277'],
+  ['Chukwu family', '+234 808 113 4402'],
+];
+
+export function isSampleRoster(state: AppState): boolean {
+  const families = state.families.filter((household) => !household.removed);
+  if (families.length === 0 || families.length > SAMPLE_HOUSEHOLDS.length) return false;
+  const sample = new Set(SAMPLE_HOUSEHOLDS.map(([name, phone]) => `${name}|${phone}`));
+  return families.every((household) => sample.has(`${household.name}|${household.phone}`));
+}
+
 export const emptyState = (): AppState => ({
   version: 1,
   settings: {

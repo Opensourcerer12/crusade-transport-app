@@ -80,6 +80,8 @@ export interface AppState {
   families: Family[];
   spots: MeetingSpot[];
   messages: InboxMessage[];
+  /** Cleared messages stay gone after a merge with another device. */
+  messageTombstones?: string[];
 }
 
 export const ATTENDANCE_LABEL: Record<Attendance, string> = {

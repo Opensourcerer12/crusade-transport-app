@@ -11,7 +11,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { detectIntent } from './whatsapp';
-import { emptyState, seedState, uid } from './seed';
+import { emptyState, isSampleRoster, seedState, uid } from './seed';
 import {
   createEvent,
   loadSyncMeta,
@@ -68,6 +68,8 @@ export interface SyncInfo {
   pending: boolean;
   lastSyncedAt?: number;
   error: string;
+  /** Something worth saying about the last join, e.g. sample data set aside. */
+  notice: string;
 }
 
 interface Store {
@@ -163,6 +165,7 @@ function useSharedRoster(
   const [pending, setPending] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>(undefined);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
 
   const metaRef = useRef<SyncMeta | null>(meta);
   const stateRef = useRef(state);
@@ -252,6 +255,7 @@ function useSharedRoster(
   const createSharedEvent = useCallback(async (): Promise<void> => {
     setStatus('syncing');
     setError('');
+    setNotice('');
     try {
       const snapshot = normalise(stateRef.current);
       const created = await createEvent(snapshot);
@@ -277,10 +281,16 @@ function useSharedRoster(
       }
       setStatus('syncing');
       setError('');
+      setNotice('');
       try {
+        // A phone that only holds the sample households must not push them into
+        // the real roster, so joining replaces that demo instead of merging it.
+        const sampleOnly = isSampleRoster(stateRef.current);
         const remote = await pullEvent(code);
         const remoteJson = JSON.stringify(normalise(remote.state));
-        const merged = mergeStates(stateRef.current, remote.state);
+        const merged = sampleOnly
+          ? normalise(remote.state)
+          : mergeStates(stateRef.current, remote.state);
         pushedRef.current = remoteJson;
         stateRef.current = merged;
         setState(merged);
@@ -288,7 +298,12 @@ function useSharedRoster(
         applyMeta({ code, revision: remote.revision });
         setStatus('synced');
         setLastSyncedAt(Date.now());
-        setPending(JSON.stringify(merged) !== remoteJson);
+        setPending(!sampleOnly && JSON.stringify(merged) !== remoteJson);
+        if (sampleOnly) {
+          setNotice(
+            'Joined. The sample households on this device were not added to the shared roster — you are looking at the real list now.',
+          );
+        }
       } catch (err) {
         setStatus('error');
         setError(err instanceof Error ? err.message : 'Could not open that shared event.');
@@ -304,6 +319,7 @@ function useSharedRoster(
     setStatus('local');
     setPending(false);
     setError('');
+    setNotice('');
     setLastSyncedAt(undefined);
   }, [applyMeta]);
 
@@ -378,8 +394,9 @@ function useSharedRoster(
       pending,
       lastSyncedAt,
       error,
+      notice,
     }),
-    [meta, status, pending, lastSyncedAt, error],
+    [meta, status, pending, lastSyncedAt, error, notice],
   );
 
   return { sync, createSharedEvent, joinSharedEvent, leaveSharedEvent, syncNow };
@@ -559,10 +576,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((current) => ({
           ...current,
           messages: current.messages.filter((m) => m.id !== id),
+          messageTombstones: [
+            ...(current.messageTombstones ?? []).filter((other) => other !== id),
+            id,
+          ],
         })),
       replaceState: (next) => setState(next),
       resetDemo: () => setState(seedState()),
-      clearAll: () => setState(emptyState()),
+      clearAll: () =>
+        setState((current) => {
+          const at = Date.now();
+          const empty = emptyState();
+          // Tombstones rather than plain absence, so the cleared households and
+          // landmarks stay cleared after merging with the other devices.
+          return {
+            ...empty,
+            settings: { ...empty.settings, updatedAt: at },
+            families: current.families.map((family) => ({
+              ...family,
+              removed: true,
+              updatedAt: at,
+            })),
+            spots: current.spots.map((spot) => ({ ...spot, removed: true, updatedAt: at })),
+            messages: [],
+            messageTombstones: [
+              ...new Set([
+                ...(current.messageTombstones ?? []),
+                ...current.messages.map((message) => message.id),
+              ]),
+            ],
+          };
+        }),
       sync: roster.sync,
       createSharedEvent: roster.createSharedEvent,
       joinSharedEvent: roster.joinSharedEvent,

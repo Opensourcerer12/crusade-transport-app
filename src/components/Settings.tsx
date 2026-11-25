@@ -64,6 +64,9 @@ export default function SettingsScreen() {
         families: parsed.families,
         spots: Array.isArray(parsed.spots) ? parsed.spots : [],
         messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+        messageTombstones: Array.isArray(parsed.messageTombstones)
+          ? parsed.messageTombstones
+          : [],
       });
       setStatus(`Loaded ${parsed.families.length} families from the backup.`);
     } catch {
@@ -157,6 +160,11 @@ export default function SettingsScreen() {
               </div>
             </div>
           )}
+          {sync.notice ? (
+            <div className="banner ok" style={{ marginTop: 12 }}>
+              {sync.notice}
+            </div>
+          ) : null}
           {sync.error ? (
             <div className="banner warn" style={{ marginTop: 12 }}>
               {sync.error}
@@ -346,7 +354,15 @@ export default function SettingsScreen() {
             <button
               className="btn ghost"
               onClick={() => {
-                if (confirm('Replace everything with the sample data?')) resetDemo();
+                if (
+                  confirm(
+                    sync.code
+                      ? `Load the sample households? They will be added to shared code ${sync.code}, so every device on it sees them.`
+                      : 'Replace everything with the sample data?',
+                  )
+                ) {
+                  resetDemo();
+                }
               }}
             >
               Load sample data
@@ -354,7 +370,15 @@ export default function SettingsScreen() {
             <button
               className="btn danger"
               onClick={() => {
-                if (confirm('Delete every family, landmark and message on this device?')) clearAll();
+                if (
+                  confirm(
+                    sync.code
+                      ? `Start empty also clears the shared roster for everyone on code ${sync.code}.\n\nEvery family, landmark and message is removed from this device and from the shared list, and the other devices will lose them too. This cannot be undone.\n\nClear everything?`
+                      : 'Delete every family, landmark and message on this device?',
+                  )
+                ) {
+                  clearAll();
+                }
               }}
             >
               Start empty

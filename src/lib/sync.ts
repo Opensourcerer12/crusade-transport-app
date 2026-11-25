@@ -36,6 +36,9 @@ export function saveSyncMeta(meta: SyncMeta | null): void {
 const stamp = (value: unknown) =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0;
 
+const tombstoneList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+
 /** Puts every record in a known shape so two devices compare the same way. */
 export function normalise(input: AppState): AppState {
   return {
@@ -55,6 +58,7 @@ export function normalise(input: AppState): AppState {
       removed: spot.removed === true,
     })),
     messages: [...(input.messages ?? [])],
+    messageTombstones: tombstoneList(input.messageTombstones),
   };
 }
 
@@ -90,8 +94,13 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
   const settings =
     remoteSettings >= localSettings ? theirs.settings : mine.settings;
 
+  const cleared = new Set<string>([
+    ...(mine.messageTombstones ?? []),
+    ...(theirs.messageTombstones ?? []),
+  ]);
   const messages = new Map<string, AppState['messages'][number]>();
   for (const message of [...theirs.messages, ...mine.messages]) {
+    if (cleared.has(message.id)) continue;
     messages.set(message.id, message);
   }
 
@@ -101,6 +110,7 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
     families: mergeRecords<Family>(mine.families, theirs.families),
     spots: mergeRecords<MeetingSpot>(mine.spots, theirs.spots),
     messages: [...messages.values()].sort((a, b) => (a.at < b.at ? 1 : -1)),
+    messageTombstones: [...cleared],
   };
 }
 
