@@ -278,6 +278,9 @@ function useSharedRoster(
       // re-serialising the whole roster every 15 seconds is wasted work on a
       // slow phone, so only do it when the server actually moved.
       if (pushedRef.current && remote.revision === current.revision) {
+        if (remote.role && remote.role !== current.role) {
+          applyMeta({ ...current, role: remote.role });
+        }
         setStatus('synced');
         setLastSyncedAt(Date.now());
         setError('');
@@ -290,7 +293,11 @@ function useSharedRoster(
         stateRef.current = merged;
         setState(merged);
       }
-      applyMeta({ ...current, revision: Math.max(current.revision, remote.revision) });
+      applyMeta({
+        ...current,
+        revision: Math.max(current.revision, remote.revision),
+        role: remote.role ?? current.role,
+      });
       setStatus('synced');
       setLastSyncedAt(Date.now());
       setError('');
@@ -301,6 +308,9 @@ function useSharedRoster(
         // unclaimed code becomes its admin, so that must never happen as a
         // background side effect of a poll.
         setNeedsClaim(true);
+        // The role belonged to whoever was signed in before, so drop it rather
+        // than label this account "Admin" on a code it has not claimed.
+        applyMeta({ ...current, role: undefined });
         setStatus('error');
         setError(`This account has not claimed ${current.code} yet.`);
         return false;

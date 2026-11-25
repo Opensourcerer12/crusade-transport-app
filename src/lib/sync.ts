@@ -156,16 +156,17 @@ export async function createEvent(
 
 export async function pullEvent(
   code: string,
-): Promise<{ revision: number; state: AppState }> {
+): Promise<{ revision: number; state: AppState; role?: Role }> {
   const body = await request<{
     revision?: number;
     state?: AppState;
+    role?: Role;
     error?: string;
   }>(`/api/event/${encodeURIComponent(code)}`, { method: 'GET' });
   if (typeof body?.revision !== 'number' || !body.state) {
     throw new Error(body?.error ?? 'Could not read the shared roster.');
   }
-  return { revision: body.revision, state: body.state };
+  return { revision: body.revision, state: body.state, role: body.role };
 }
 
 /**

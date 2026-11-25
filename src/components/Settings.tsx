@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  issueResetCode,
   listMembers,
   revokeMember,
   setMemberRole,
@@ -483,6 +484,7 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
   const [members, setMembers] = useState<EventMember[]>([]);
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState('');
+  const [reset, setReset] = useState<{ name: string; code: string; minutes: number } | null>(null);
 
   const load = async () => {
     try {
@@ -506,6 +508,26 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not remove that person.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const resetFor = async (member: EventMember) => {
+    if (
+      !confirm(
+        `Create a reset code for ${member.name}?\n\nThey enter it on the sign-in screen with “Forgot your password?”. The code works once, and using it signs them out on every device.`,
+      )
+    ) {
+      return;
+    }
+    setBusyId(member.userId);
+    try {
+      const result = await issueResetCode(code, member.userId);
+      setReset({ name: member.name, code: result.code, minutes: result.minutes });
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create a reset code.');
     } finally {
       setBusyId('');
     }
@@ -537,6 +559,23 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
       </div>
       <div className="card-body">
         {error ? <div className="banner warn">{error}</div> : null}
+        {reset ? (
+          <div className="banner ok">
+            <div>
+              <strong>
+                Reset code for {reset.name}: {reset.code}
+              </strong>
+              <p className="hint" style={{ marginTop: 4 }}>
+                Read it to them. They choose “Forgot your password?” on the sign-in screen, enter
+                this code with a new password, and it stops working once used. It expires in{' '}
+                {reset.minutes} minutes.
+              </p>
+              <button className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => setReset(null)}>
+                Done
+              </button>
+            </div>
+          </div>
+        ) : null}
         <div className="access-list">
           {members.map((member) => (
             <div className="access-row" key={member.userId}>
@@ -559,6 +598,13 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
                 onClick={() => void change(member)}
               >
                 {member.role === 'admin' ? 'Make user' : 'Make admin'}
+              </button>
+              <button
+                className="btn sm ghost"
+                disabled={busyId === member.userId}
+                onClick={() => void resetFor(member)}
+              >
+                Reset password
               </button>
               {member.userId !== currentUserId ? (
                 <button

@@ -136,6 +136,16 @@ export async function revokeMember(code: string, userId: string): Promise<void> 
   }
 }
 
+export async function issueResetCode(
+  code: string,
+  userId: string,
+): Promise<{ code: string; minutes: number }> {
+  return call<{ code: string; minutes: number }>(
+    `/api/event/${encodeURIComponent(code)}/members/${encodeURIComponent(userId)}/reset-code`,
+    {},
+  );
+}
+
 interface AuthState {
   session: Session | null;
   user: Account | null;
@@ -143,6 +153,7 @@ interface AuthState {
   error: string;
   signIn: (email: string, password: string) => Promise<boolean>;
   signUp: (name: string, email: string, password: string) => Promise<boolean>;
+  resetPassword: (email: string, code: string, password: string) => Promise<boolean>;
   signOut: () => Promise<void>;
   clearError: () => void;
 }
@@ -179,6 +190,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [run],
   );
 
+  const reset = useCallback(
+    (email: string, code: string, password: string) =>
+      run(() => startSession('/api/auth/reset', { email, code, password })),
+    [run],
+  );
+
   const signOut = useCallback(async () => {
     await logoutAccount();
     setSession(null);
@@ -193,10 +210,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       error,
       signIn,
       signUp,
+      resetPassword: reset,
       signOut,
       clearError: () => setError(''),
     }),
-    [session, busy, error, signIn, signUp, signOut],
+    [session, busy, error, signIn, signUp, reset, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

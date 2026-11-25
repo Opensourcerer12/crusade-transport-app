@@ -22,10 +22,20 @@ const PASSWORD_ITERATIONS = 100_000;
 // happens. Windows are short for sign-in (brute force) and long for sign-up
 // (account spam), and the email counter is cleared by a correct password.
 const LOGIN_WINDOW_MS = 10 * 60_000;
-const LOGIN_ATTEMPTS_PER_IP = 20;
+// Only wrong passwords are counted against the network. Everyone arriving on one
+// WiFi and typing their password correctly is never throttled; repeated guesses
+// from the same network still are.
+const LOGIN_FAILURES_PER_NETWORK = 20;
 const LOGIN_ATTEMPTS_PER_EMAIL = 5;
 const REGISTER_WINDOW_MS = 60 * 60_000;
-const REGISTER_ATTEMPTS_PER_IP = 10;
+// A group creating accounts on venue WiFi is bursty, so this only stops spam.
+const REGISTER_ATTEMPTS_PER_IP = 20;
+// Reset codes are short-lived and read out loud, so guessing is counted per
+// network and per email like a sign-in, and the code dies after one use.
+const RESET_WINDOW_MS = 60 * 60_000;
+const RESET_ATTEMPTS_PER_IP = 20;
+const RESET_ATTEMPTS_PER_EMAIL = 5;
+const RESET_CODE_MINUTES = 60;
 
 const encoder = new TextEncoder();
 
@@ -176,6 +186,17 @@ async function ensureSchema(db) {
        )`,
     )
     .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS password_resets (
+         user_id TEXT PRIMARY KEY,
+         code_hash TEXT NOT NULL,
+         created_by TEXT NOT NULL,
+         created_at TEXT NOT NULL,
+         expires_at INTEGER NOT NULL
+       )`,
+    )
+    .run();
 }
 
 async function issueSession(db, userId) {
@@ -267,11 +288,27 @@ async function noteAttempt(db, key, windowMs) {
   return { count: row?.count ?? 1, windowStart };
 }
 
-/** Returns a 429 response when any of the counters is over its limit. */
-async function rateLimit(db, checks) {
+/** The count for a key in its current window, without spending an attempt. */
+async function attemptCount(db, key, windowMs) {
+  const row = await db
+    .prepare('SELECT window_start, count FROM auth_attempts WHERE key = ?')
+    .bind(key)
+    .first();
+  if (!row) return { count: 0, windowStart: Date.now() };
+  if (Date.now() - row.window_start >= windowMs) return { count: 0, windowStart: Date.now() };
+  return { count: row.count, windowStart: row.window_start };
+}
+
+/** Spends one attempt for each key that did not succeed. */
+async function spendAttempts(db, checks) {
+  for (const check of checks) await noteAttempt(db, check.key, check.windowMs);
+}
+
+/** Returns a 429 response when any of the counters has reached its limit. */
+async function overLimit(db, checks) {
   for (const check of checks) {
-    const state = await noteAttempt(db, check.key, check.windowMs);
-    if (state.count > check.limit) {
+    const state = await attemptCount(db, check.key, check.windowMs);
+    if (state.count >= check.limit) {
       const retryAfter = Math.max(
         1,
         Math.ceil((state.windowStart + check.windowMs - Date.now()) / 1000),
@@ -293,15 +330,16 @@ async function rateLimit(db, checks) {
 
 async function register(request, db) {
   // Counted before parsing or hashing: a burst of sign-ups must not cost CPU.
-  const limited = await rateLimit(db, [
+  const registerKey = { key: `register:ip:${clientIp(request)}`, windowMs: REGISTER_WINDOW_MS };
+  const limited = await overLimit(db, [
     {
-      key: `register:ip:${clientIp(request)}`,
-      windowMs: REGISTER_WINDOW_MS,
+      ...registerKey,
       limit: REGISTER_ATTEMPTS_PER_IP,
-      message: 'Too many accounts created from this network. Try again later.',
+      message: 'Too many accounts created from this network. Try again in a little while.',
     },
   ]);
   if (limited) return limited;
+  await spendAttempts(db, [registerKey]);
 
   const body = await request.json().catch(() => null);
   const email = normaliseEmail(body?.email);
@@ -334,18 +372,21 @@ async function login(request, db) {
   const email = normaliseEmail(body?.email);
   const password = String(body?.password ?? '');
 
+  const network = { key: `login:ip:${clientIp(request)}`, windowMs: LOGIN_WINDOW_MS };
+  const perEmail = { key: `login:email:${email || 'blank'}`, windowMs: LOGIN_WINDOW_MS };
+
   // Both counters are checked before PBKDF2 runs, so guessing costs the
-  // attacker wall-clock time without costing us processor time.
-  const limited = await rateLimit(db, [
+  // attacker wall-clock time without costing us processor time. Only wrong
+  // passwords are counted, so a room signing in on one WiFi at the venue is
+  // never held up by the people typing correctly.
+  const limited = await overLimit(db, [
     {
-      key: `login:ip:${clientIp(request)}`,
-      windowMs: LOGIN_WINDOW_MS,
-      limit: LOGIN_ATTEMPTS_PER_IP,
-      message: 'Too many sign-in attempts from this network. Wait a few minutes and try again.',
+      ...network,
+      limit: LOGIN_FAILURES_PER_NETWORK,
+      message: 'Too many wrong passwords from this network. Wait a few minutes and try again.',
     },
     {
-      key: `login:email:${email || 'blank'}`,
-      windowMs: LOGIN_WINDOW_MS,
+      ...perEmail,
       limit: LOGIN_ATTEMPTS_PER_EMAIL,
       message: 'Too many tries for this email. Wait a few minutes and try again.',
     },
@@ -357,8 +398,12 @@ async function login(request, db) {
     .bind(email)
     .first();
   const wrong = json({ error: 'Email or password is not right.' }, 401);
-  if (!row) return wrong;
-  if (!sameSecret(await hashPassword(password, row.salt), row.hash)) return wrong;
+  const failed = async (response) => {
+    await spendAttempts(db, [network, perEmail]);
+    return response;
+  };
+  if (!row) return failed(wrong);
+  if (!sameSecret(await hashPassword(password, row.salt), row.hash)) return failed(wrong);
   // The right password clears the per-email counter, so a mistyped password
   // cannot lock the real owner out for the rest of the window.
   await db
@@ -377,23 +422,129 @@ async function logout(request, db) {
   return json({ ok: true });
 }
 
+/**
+ * A forgotten password is reset by an admin, not by email: no account here has a
+ * mailbox we can send to, and the venue may have no signal. The admin reads the
+ * code out, it works once, and it expires on its own.
+ */
+async function issueResetCode(db, code, userId, actorId, actorRole) {
+  if (actorRole !== 'admin') {
+    return json({ error: 'Only an admin can reset a password.' }, 403);
+  }
+  const target = await membership(db, code, userId);
+  if (!target) return json({ error: 'That person is not on this event.' }, 404);
+
+  const reset = randomCode();
+  const expiresAt = Date.now() + RESET_CODE_MINUTES * 60_000;
+  await db
+    .prepare(
+      `INSERT INTO password_resets (user_id, code_hash, created_by, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         code_hash = excluded.code_hash,
+         created_by = excluded.created_by,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`,
+    )
+    .bind(userId, await sha256(reset), actorId, new Date().toISOString(), expiresAt)
+    .run();
+  return json({ code: reset, minutes: RESET_CODE_MINUTES });
+}
+
+async function resetPassword(request, db) {
+  const ip = { key: `reset:ip:${clientIp(request)}`, windowMs: RESET_WINDOW_MS };
+  const limited = await overLimit(db, [
+    {
+      ...ip,
+      limit: RESET_ATTEMPTS_PER_IP,
+      message: 'Too many reset attempts from this network. Try again in a little while.',
+    },
+  ]);
+  if (limited) return limited;
+  await spendAttempts(db, [ip]);
+
+  const body = await request.json().catch(() => null);
+  const email = normaliseEmail(body?.email);
+  const reset = String(body?.code ?? '').trim().toUpperCase();
+  const password = String(body?.password ?? '');
+
+  if (password.length < 8) {
+    return json({ error: 'Use at least 8 characters for the new password.' }, 400);
+  }
+
+  const perEmail = { key: `reset:email:${email || 'blank'}`, windowMs: RESET_WINDOW_MS };
+  const emailLimited = await overLimit(db, [
+    {
+      ...perEmail,
+      limit: RESET_ATTEMPTS_PER_EMAIL,
+      message: 'Too many reset codes tried for this email. Ask for a new code later.',
+    },
+  ]);
+  if (emailLimited) return emailLimited;
+
+  // The same answer for an unknown email, a stale code and a wrong code, so this
+  // endpoint cannot be used to find out which addresses have accounts.
+  const noMatch = json(
+    { error: 'That email and reset code do not match. Ask an admin for a new code.' },
+    400,
+  );
+  const reject = async () => {
+    await spendAttempts(db, [perEmail]);
+    return noMatch;
+  };
+
+  if (!validEmail(email) || reset.length !== 6) return reject();
+
+  const user = await db
+    .prepare('SELECT id, email, name FROM users WHERE email = ?')
+    .bind(email)
+    .first();
+  if (!user) return reject();
+
+  const row = await db
+    .prepare('SELECT code_hash, expires_at FROM password_resets WHERE user_id = ?')
+    .bind(user.id)
+    .first();
+  if (!row) return reject();
+  if (row.expires_at < Date.now()) {
+    await db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(user.id).run();
+    return reject();
+  }
+  if (!sameSecret(await sha256(reset), row.code_hash)) return reject();
+
+  const salt = randomHex(16);
+  const hash = await hashPassword(password, salt);
+  await db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').bind(salt, hash, user.id).run();
+  await db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(user.id).run();
+  // Whoever had the old password loses every device: a reset is also the repair
+  // when a phone was shared or lost.
+  await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
+  await db.prepare('DELETE FROM auth_attempts WHERE key = ?').bind(`login:email:${email}`).run();
+
+  const token = await issueSession(db, user.id);
+  return json({ token, user: { id: user.id, email: user.email, name: user.name } });
+}
+
 /* ---------- shared rosters ---------- */
 
 function invalidState(state) {
   return !state || typeof state !== 'object' || !Array.isArray(state.families);
 }
 
-async function readEvent(db, code) {
+async function readEvent(db, code, role) {
   const row = await db
     .prepare('SELECT revision, state, updated_at FROM events WHERE code = ?')
     .bind(code)
     .first();
   if (!row) return json({ error: 'No shared roster with that code.' }, 404);
+  // The role travels with the roster: a phone handed to another account must
+  // learn that account's role instead of keeping the previous one.
   return json({
     code,
     revision: row.revision,
     updatedAt: row.updated_at,
     state: JSON.parse(row.state),
+    role,
   });
 }
 
@@ -591,6 +742,7 @@ async function handle(request, url, env, user) {
   if (path === '/api/auth/register' && method === 'POST') return register(request, db);
   if (path === '/api/auth/login' && method === 'POST') return login(request, db);
   if (path === '/api/auth/logout' && method === 'POST') return logout(request, db);
+  if (path === '/api/auth/reset' && method === 'POST') return resetPassword(request, db);
   if (path === '/api/auth/me' && method === 'GET') {
     return user ? json({ user }) : json({ error: 'Sign in first.' }, 401);
   }
@@ -601,6 +753,17 @@ async function handle(request, url, env, user) {
   if (path === '/api/event') {
     if (method === 'POST') return createEvent(request, db, user);
     return json({ error: 'Method not allowed' }, 405);
+  }
+
+  const resetMatch = path.match(
+    /^\/api\/event\/([A-Za-z0-9]{6})\/members\/([A-Za-z0-9-]{1,64})\/reset-code$/,
+  );
+  if (resetMatch) {
+    if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    const code = resetMatch[1].toUpperCase();
+    const mine = await membership(db, code, user.id);
+    if (!mine) return json({ error: 'Join this code first.' }, 403);
+    return issueResetCode(db, code, resetMatch[2], user.id, mine.role);
   }
 
   const membersMatch = path.match(/^\/api\/event\/([A-Za-z0-9]{6})\/members(?:\/([A-Za-z0-9-]{1,64}))?$/);
@@ -629,7 +792,7 @@ async function handle(request, url, env, user) {
     const code = match[1].toUpperCase();
     const mine = await membership(db, code, user.id);
     if (!mine) return json({ error: 'Join this code first.' }, 403);
-    if (method === 'GET') return readEvent(db, code);
+    if (method === 'GET') return readEvent(db, code, mine.role);
     if (method === 'PUT') return writeEvent(request, db, code);
     return json({ error: 'Method not allowed' }, 405);
   }
