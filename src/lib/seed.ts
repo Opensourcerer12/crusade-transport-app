@@ -79,8 +79,13 @@ function spots(): MeetingSpot[] {
   ];
 }
 
-export function seedState(): AppState {
-  const families: Family[] = [
+/**
+ * The sample roster, written down once: the demo screen and the "is this
+ * device still showing the demo?" check both read this list, so they cannot
+ * drift apart when a household is added or renamed.
+ */
+function sampleFamilies(): Family[] {
+  return [
     family({
       name: 'Adeyemi family',
       phone: '+234 803 111 2233',
@@ -224,6 +229,10 @@ export function seedState(): AppState {
       ],
     }),
   ];
+}
+
+export function seedState(): AppState {
+  const families = sampleFamilies();
 
   return {
     version: 1,
@@ -244,28 +253,19 @@ export function seedState(): AppState {
 }
 
 /**
- * The households in the sample roster, by name and phone. A device that holds
- * nothing but these is still showing the demo, so joining a shared event
- * replaces them instead of pushing them into everyone else's roster.
+ * Name and phone are what identify a sample household, because ids are random
+ * on every device. A device that holds nothing but these is still showing the
+ * demo, so joining a shared event replaces them instead of pushing them into
+ * everyone else's roster.
  */
-const SAMPLE_HOUSEHOLDS: [string, string][] = [
-  ['Adeyemi family', '+234 803 111 2233'],
-  ['Okafor family', '+234 806 442 8871'],
-  ['Balogun family', '+234 810 993 4410'],
-  ['Nwosu family', '+234 802 776 1120'],
-  ['Adeboye family', '+234 805 331 7788'],
-  ['Eze family', '+234 807 220 6654'],
-  ['Salami family', '+234 809 887 3345'],
-  ['Okonkwo family', '+234 703 445 9901'],
-  ['Ibrahim family', '+234 815 660 2277'],
-  ['Chukwu family', '+234 808 113 4402'],
-];
+const householdKey = (household: Pick<Family, 'name' | 'phone'>) =>
+  `${household.name}|${household.phone}`;
 
 export function isSampleRoster(state: AppState): boolean {
   const families = state.families.filter((household) => !household.removed);
-  if (families.length === 0 || families.length > SAMPLE_HOUSEHOLDS.length) return false;
-  const sample = new Set(SAMPLE_HOUSEHOLDS.map(([name, phone]) => `${name}|${phone}`));
-  return families.every((household) => sample.has(`${household.name}|${household.phone}`));
+  const sample = new Set(sampleFamilies().map(householdKey));
+  if (families.length === 0 || families.length > sample.size) return false;
+  return families.every((household) => sample.has(householdKey(household)));
 }
 
 export const emptyState = (): AppState => ({

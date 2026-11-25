@@ -37,6 +37,12 @@ import type {
 
 const KEY = 'crusade-transport.v1';
 
+/** Marks a message as gone for good, so a merge cannot bring it back. */
+const tombstonedMessages = (current: AppState, id: string): string[] => [
+  ...(current.messageTombstones ?? []).filter((other) => other !== id),
+  id,
+];
+
 function load(): AppState {
   try {
     const raw = localStorage.getItem(KEY);
@@ -50,6 +56,10 @@ function load(): AppState {
       families: parsed.families,
       spots: Array.isArray(parsed.spots) ? parsed.spots : [],
       messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+      // Kept across reloads, otherwise a pull would bring an undone message back.
+      messageTombstones: Array.isArray(parsed.messageTombstones)
+        ? parsed.messageTombstones.filter((id): id is string => typeof id === 'string')
+        : [],
     };
   } catch {
     return seedState();
@@ -569,17 +579,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 ? { ...f, members: before, updatedAt: Date.now() }
                 : f,
             ),
+            // The undo has to outlive a sync: another device may still hold the
+            // message, and a merge would otherwise restore it along with the
+            // statuses it had changed.
             messages: current.messages.filter((m) => m.id !== id),
+            messageTombstones: tombstonedMessages(current, id),
           };
         }),
       deleteMessage: (id) =>
         setState((current) => ({
           ...current,
           messages: current.messages.filter((m) => m.id !== id),
-          messageTombstones: [
-            ...(current.messageTombstones ?? []).filter((other) => other !== id),
-            id,
-          ],
+          messageTombstones: tombstonedMessages(current, id),
         })),
       replaceState: (next) => setState(next),
       resetDemo: () => setState(seedState()),
