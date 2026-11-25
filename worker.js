@@ -9,6 +9,39 @@
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_STATE_BYTES = 900_000;
 
+/**
+ * The installed Android app runs from its own bundled files, so its requests
+ * arrive from the WebView's local origin rather than this one. The website sends
+ * no Origin header for these calls and needs nothing here.
+ */
+const APP_ORIGINS = new Set(['https://localhost', 'http://localhost', 'capacitor://localhost']);
+
+function withCors(response, request) {
+  const origin = request.headers.get('Origin');
+  if (!origin || !APP_ORIGINS.has(origin)) return response;
+  const copy = new Response(response.body, response);
+  copy.headers.set('access-control-allow-origin', origin);
+  copy.headers.set('vary', 'Origin');
+  return copy;
+}
+
+function preflight(request) {
+  const origin = request.headers.get('Origin');
+  if (!origin || !APP_ORIGINS.has(origin)) {
+    return json({ error: 'Origin not allowed.' }, 403);
+  }
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'access-control-allow-origin': origin,
+      'access-control-allow-methods': 'GET, POST, PUT, OPTIONS',
+      'access-control-allow-headers': 'content-type',
+      'access-control-max-age': '86400',
+      vary: 'Origin',
+    },
+  });
+}
+
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -165,15 +198,19 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    if (request.method === 'OPTIONS') return preflight(request);
     if (!env.DB) {
-      return json({ error: 'Sharing is not set up on this deployment.' }, 503);
+      return withCors(json({ error: 'Sharing is not set up on this deployment.' }, 503), request);
     }
     try {
-      return await handle(request, url, env);
+      return withCors(await handle(request, url, env), request);
     } catch (error) {
-      return json(
-        { error: 'The shared roster is unavailable.', detail: String(error?.message ?? error) },
-        500,
+      return withCors(
+        json(
+          { error: 'The shared roster is unavailable.', detail: String(error?.message ?? error) },
+          500,
+        ),
+        request,
       );
     }
   },

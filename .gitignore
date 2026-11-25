@@ -2,3 +2,10 @@ node_modules
 dist
 .env
 .env.*
+
+# Keep the Capacitor build settings; the APK and Gradle output are artifacts.
+!.env.capacitor
+release/
+android/app/build/
+android/.gradle/
+android/local.properties

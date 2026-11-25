@@ -29,7 +29,13 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 );
 
-if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+// The installed app carries its own copy of these files, so an offline cache on
+// top of them would only risk serving a stale build after an app update.
+const capacitor = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } })
+  .Capacitor;
+const isNativeApp = Boolean(capacitor?.isNativePlatform?.());
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator && !isNativeApp) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {
       /* offline caching is a bonus; the app works without it */

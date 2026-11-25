@@ -2,6 +2,14 @@ import type { AppState, Family, MeetingSpot } from './types';
 
 const META_KEY = 'crusade-transport.sync.v1';
 
+/**
+ * Where the shared roster lives. Empty on the website, where the API shares its
+ * origin; the installed Android app serves its own bundled files from
+ * https://localhost, so it is built (mode `capacitor`) with the public
+ * deployment URL set and calls that instead.
+ */
+const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '');
+
 export interface SyncMeta {
   code: string;
   revision: number;
@@ -115,7 +123,7 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
     cache: 'no-store',
@@ -167,7 +175,7 @@ export async function pushState(
   baseRevision: number,
   state: AppState,
 ): Promise<PushResult> {
-  const response = await fetch(`/api/event/${encodeURIComponent(code)}`, {
+  const response = await fetch(`${API_BASE}/api/event/${encodeURIComponent(code)}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ baseRevision, state: normalise(state) }),
