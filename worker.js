@@ -398,6 +398,36 @@ async function login(request, db) {
   return json({ token, user: { id: row.id, email: row.email, name: row.name } });
 }
 
+/**
+ * Changing a password needs the current one, so a phone left signed in cannot be
+ * used to lock its owner out. Every other device is signed out; the device that
+ * made the change keeps working.
+ */
+async function changePassword(request, db, user) {
+  const body = await request.json().catch(() => null);
+  const currentPassword = String(body?.current ?? '');
+  const nextPassword = String(body?.next ?? '');
+  if (nextPassword.length < 8) {
+    return json({ error: 'Use at least 8 characters for the new password.' }, 400);
+  }
+
+  const row = await db.prepare('SELECT salt, hash FROM users WHERE id = ?').bind(user.id).first();
+  if (!row || !sameSecret(await hashPassword(currentPassword, row.salt), row.hash)) {
+    return json({ error: 'That is not your current password.' }, 401);
+  }
+
+  const salt = randomHex(16);
+  await db
+    .prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?')
+    .bind(salt, await hashPassword(nextPassword, salt), user.id)
+    .run();
+  await db
+    .prepare('DELETE FROM sessions WHERE user_id = ? AND token <> ?')
+    .bind(user.id, await sha256(bearerToken(request)))
+    .run();
+  return json({ ok: true });
+}
+
 async function logout(request, db) {
   const token = bearerToken(request);
   if (token) {
@@ -729,6 +759,10 @@ async function handle(request, url, env, user) {
   if (path === '/api/auth/reset' && method === 'POST') return resetPassword(request, db);
   if (path === '/api/auth/me' && method === 'GET') {
     return user ? json({ user }) : json({ error: 'Sign in first.' }, 401);
+  }
+  if (path === '/api/auth/password' && method === 'POST') {
+    if (!user) return json({ error: 'Sign in first.' }, 401);
+    return changePassword(request, db, user);
   }
 
   // Everything below needs a signed-in account.

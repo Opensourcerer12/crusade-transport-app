@@ -116,6 +116,14 @@ export async function logoutAccount(): Promise<void> {
   }
 }
 
+/** Your own password: needs the current one, and signs out your other devices. */
+export async function changePassword(currentPassword: string, nextPassword: string): Promise<void> {
+  await call<{ ok: boolean }>('/api/auth/password', {
+    current: currentPassword,
+    next: nextPassword,
+  });
+}
+
 export interface EventMember {
   userId: string;
   name: string;

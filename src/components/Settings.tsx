@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  changePassword,
   issueResetCode,
   listMembers,
   revokeMember,
@@ -146,6 +147,9 @@ export default function SettingsScreen() {
           <button className="btn sm ghost" onClick={() => void signOut()}>
             Sign out
           </button>
+        </div>
+        <div className="card-body">
+          <PasswordCard />
         </div>
       </div>
 
@@ -518,6 +522,86 @@ export default function SettingsScreen() {
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * Changing your own password needs no admin: it asks for the current one, so a
+ * phone left signed in cannot lock its owner out.
+ */
+function PasswordCard() {
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState('');
+  const [error, setError] = useState('');
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setDone('');
+    try {
+      await changePassword(current, next);
+      setCurrent('');
+      setNext('');
+      setDone('Password changed. Your other devices were signed out.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change the password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="form-grid" onSubmit={(event) => void submit(event)}>
+      <div className="field">
+        <label htmlFor="password-current">Current password</label>
+        <input
+          id="password-current"
+          className="input"
+          type="password"
+          autoComplete="current-password"
+          value={current}
+          onChange={(event) => setCurrent(event.target.value)}
+          required
+        />
+      </div>
+      <div className="field">
+        <label htmlFor="password-next">New password</label>
+        <input
+          id="password-next"
+          className="input"
+          type="password"
+          autoComplete="new-password"
+          minLength={8}
+          value={next}
+          onChange={(event) => setNext(event.target.value)}
+          required
+        />
+        <span className="hint">
+          At least 8 characters. Other devices sign out; this one stays signed in.
+        </span>
+      </div>
+      <div className="field span-2">
+        <div className="row">
+          <button className="btn" type="submit" disabled={busy || !current || next.length < 8}>
+            {busy ? 'Working…' : 'Change password'}
+          </button>
+        </div>
+        {done ? (
+          <div className="banner ok" style={{ marginTop: 10 }}>
+            {done}
+          </div>
+        ) : null}
+        {error ? (
+          <div className="banner warn" style={{ marginTop: 10 }}>
+            {error}
+          </div>
+        ) : null}
+      </div>
+    </form>
   );
 }
 
