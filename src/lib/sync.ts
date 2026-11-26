@@ -1,8 +1,9 @@
 import { API_BASE, ApiError } from './api';
-import { authHeaders } from './auth';
+import { authHeaders, expireSession } from './auth';
 import type { AppState, Family, MeetingSpot, Role } from './types';
 
 const META_KEY = 'crusade-transport.sync.v1';
+const LEFT_KEY = 'crusade-transport.sync.left.v1';
 
 export interface SyncMeta {
   code: string;
@@ -26,6 +27,29 @@ export function loadSyncMeta(): SyncMeta | null {
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * The code this phone stopped sharing. The list stays on the device, but it is
+ * still that event's roster, so joining a different code must replace it rather
+ * than merge one event's families into another.
+ */
+export function loadLeftCode(): string | null {
+  try {
+    const value = localStorage.getItem(LEFT_KEY);
+    return value && /^[A-Z0-9]{6}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLeftCode(code: string | null): void {
+  try {
+    if (code) localStorage.setItem(LEFT_KEY, code);
+    else localStorage.removeItem(LEFT_KEY);
+  } catch {
+    /* blocked storage: a later join may then merge the old list */
   }
 }
 
@@ -131,6 +155,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const body = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
 
+  // A 401 on a roster call means the token is gone, not that a password was
+  // wrong, so the app has to go back to the sign-in screen.
+  if (response.status === 401) expireSession();
   if (!response.ok) {
     throw new ApiError(
       body?.error ?? `The shared roster could not be reached (${response.status}).`,
@@ -200,6 +227,7 @@ export async function pushState(
     cache: 'no-store',
   });
 
+  if (response.status === 401) expireSession();
   const body = (await response.json().catch(() => null)) as
     | {
         revision?: number;

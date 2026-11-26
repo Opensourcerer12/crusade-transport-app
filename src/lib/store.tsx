@@ -16,11 +16,13 @@ import { ApiError } from './api';
 import {
   createEvent,
   joinEvent,
+  loadLeftCode,
   loadSyncMeta,
   mergeStates,
   normalise,
   pullEvent,
   pushState,
+  saveLeftCode,
   saveSyncMeta,
   type SyncMeta,
   type SyncStatus,
@@ -87,9 +89,26 @@ export interface SyncInfo {
   role: Role | null;
   /** The device holds a code this account has not claimed yet. */
   needsClaim: boolean;
+  /**
+   * The code this phone stopped sharing but still holds the list from, so the
+   * screen can warn that joining another code replaces that list.
+   */
+  leftCode: string | null;
 }
 
-interface Store {
+/** The calls that move this device between shared rosters. */
+interface SyncActions {
+  createSharedEvent: () => Promise<void>;
+  /** Joins a code, moving this device off any code it already holds. */
+  joinSharedEvent: (code: string) => Promise<void>;
+  /** Claims the code this device already holds, after the user confirms. */
+  claimSharedEvent: () => Promise<void>;
+  /** Stops sharing: the list stays on this phone as a device-only roster. */
+  leaveSharedEvent: () => void;
+  syncNow: () => Promise<void>;
+}
+
+interface Store extends SyncActions {
   state: AppState;
   people: PersonRow[];
   update: (mutator: (state: AppState) => AppState) => void;
@@ -113,12 +132,6 @@ interface Store {
   resetDemo: () => void;
   clearAll: () => void;
   sync: SyncInfo;
-  createSharedEvent: () => Promise<void>;
-  joinSharedEvent: (code: string) => Promise<void>;
-  /** Claims the code this device already holds, after the user confirms. */
-  claimSharedEvent: () => Promise<void>;
-  leaveSharedEvent: () => void;
-  syncNow: () => Promise<void>;
 }
 
 const StoreContext = createContext<Store | null>(null);
@@ -190,18 +203,11 @@ function applyIntent(
 function useSharedRoster(
   state: AppState,
   setState: Dispatch<SetStateAction<AppState>>,
-): {
-  sync: SyncInfo;
-  createSharedEvent: () => Promise<void>;
-  joinSharedEvent: (code: string) => Promise<void>;
-  /** Claims the code this device already holds, after the user confirms. */
-  claimSharedEvent: () => Promise<void>;
-  leaveSharedEvent: () => void;
-  syncNow: () => Promise<void>;
-} {
+): SyncActions & { sync: SyncInfo } {
   const [meta, setMeta] = useState<SyncMeta | null>(() => loadSyncMeta());
   const [status, setStatus] = useState<SyncStatus>(() => (loadSyncMeta() ? 'synced' : 'local'));
   const [pending, setPending] = useState(false);
+  const [leftCode, setLeftCode] = useState<string | null>(loadLeftCode);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>(undefined);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -212,7 +218,20 @@ function useSharedRoster(
   const pushedRef = useRef('');
   const pulledRef = useRef(false);
   const inflightRef = useRef(false);
+  const pendingRef = useRef(false);
   const timerRef = useRef<number | undefined>(undefined);
+
+  // Pending is read by the poll timer as well as rendered, so both follow one
+  // setter instead of drifting apart.
+  const markPending = useCallback((value: boolean) => {
+    pendingRef.current = value;
+    setPending(value);
+  }, []);
+
+  const rememberLeft = useCallback((code: string | null) => {
+    saveLeftCode(code);
+    setLeftCode(code);
+  }, []);
 
   const applyMeta = useCallback((next: SyncMeta | null) => {
     metaRef.current = next;
@@ -227,7 +246,7 @@ function useSharedRoster(
     const snapshot = normalise(stateRef.current);
     const serialized = JSON.stringify(snapshot);
     if (serialized === pushedRef.current) {
-      setPending(false);
+      markPending(false);
       return;
     }
 
@@ -235,13 +254,16 @@ function useSharedRoster(
     setStatus('syncing');
     try {
       const result = await pushState(current.code, current.revision, snapshot);
+      // The phone may have switched to another code while this was in flight; the
+      // answer belongs to the code we just left, so it must not touch the new one.
+      if (metaRef.current?.code !== current.code) return;
       if (result.ok) {
         pushedRef.current = serialized;
         applyMeta({ ...current, revision: result.revision });
         setStatus('synced');
         setLastSyncedAt(Date.now());
         setError('');
-        setPending(false);
+        markPending(false);
       } else {
         const remote = normalise(result.state);
         const merged = mergeStates(stateRef.current, result.state);
@@ -251,13 +273,14 @@ function useSharedRoster(
         applyMeta({ ...current, revision: result.revision });
         setStatus('synced');
         setLastSyncedAt(Date.now());
-        setPending(JSON.stringify(merged) !== JSON.stringify(remote));
+        markPending(JSON.stringify(merged) !== JSON.stringify(remote));
       }
     } catch (err) {
+      if (metaRef.current?.code !== current.code) return;
       if (err instanceof ApiError && err.status === 403) setNeedsClaim(true);
       setStatus(navigator.onLine === false ? 'offline' : 'error');
       setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
-      setPending(true);
+      markPending(true);
     } finally {
       inflightRef.current = false;
       if (JSON.stringify(normalise(stateRef.current)) !== pushedRef.current) {
@@ -267,13 +290,19 @@ function useSharedRoster(
         }, 1500);
       }
     }
-  }, [applyMeta, setState]);
+  }, [applyMeta, markPending, setState]);
 
   const pullNow = useCallback(async (): Promise<boolean> => {
     const current = metaRef.current;
     if (!current) return false;
     try {
       const remote = await pullEvent(current.code);
+      // A switch to another code while this poll was in flight must not write the
+      // old code's roster, or the old code, back over the new one.
+      if (metaRef.current?.code !== current.code) return false;
+      // A pull that worked means this device may push again, even when the first
+      // attempt after opening the app failed and left pushes switched off.
+      pulledRef.current = true;
       // A poll usually finds the revision it left behind. Merging and
       // re-serialising the whole roster every 15 seconds is wasted work on a
       // slow phone, so only do it when the server actually moved.
@@ -303,6 +332,7 @@ function useSharedRoster(
       setError('');
       return true;
     } catch (err) {
+      if (metaRef.current?.code !== current.code) return false;
       if (err instanceof ApiError && err.status === 403) {
         // Claiming is deliberately explicit. The first person to claim an
         // unclaimed code becomes its admin, so that must never happen as a
@@ -331,14 +361,15 @@ function useSharedRoster(
       pushedRef.current = JSON.stringify(snapshot);
       pulledRef.current = true;
       applyMeta({ code: created.code, revision: created.revision, role: created.role });
+      rememberLeft(null);
       setStatus('synced');
       setLastSyncedAt(Date.now());
-      setPending(false);
+      markPending(false);
     } catch (err) {
       setStatus('error');
       setError(err instanceof Error ? err.message : 'Could not create a shared event.');
     }
-  }, [applyMeta]);
+  }, [applyMeta, markPending, rememberLeft]);
 
   const joinSharedEvent = useCallback(
     async (raw: string): Promise<void> => {
@@ -351,26 +382,33 @@ function useSharedRoster(
       setStatus('syncing');
       setError('');
       setNotice('');
+      // A phone that already holds a code belongs to that event, and the sample
+      // households belong to no event at all. Merging either into this roster
+      // would put another list's families and messages into this event, so the
+      // phone adopts the code's own list instead — no stop-syncing step first.
+      // The code this phone is on, or the one it stopped sharing but still holds
+      // the list from: either way that list belongs to another event.
+      const previous = metaRef.current?.code ?? leftCode;
+      const switching = previous !== null && previous !== code;
+      const sampleOnly = isSampleRoster(stateRef.current);
+      const replaced = switching || sampleOnly;
       try {
-        // A phone that only holds the sample households must not push them into
-        // the real roster, so joining replaces that demo instead of merging it.
-        const sampleOnly = isSampleRoster(stateRef.current);
         // Joining is a server call: it is what gives this account access, and it
         // reports the role the app should offer admin controls for.
         const joined = await joinEvent(code);
         const remote = await pullEvent(code);
-        const remoteJson = JSON.stringify(normalise(remote.state));
-        const merged = sampleOnly
-          ? normalise(remote.state)
-          : mergeStates(stateRef.current, remote.state);
+        const remoteState = normalise(remote.state);
+        const remoteJson = JSON.stringify(remoteState);
+        const merged = replaced ? remoteState : mergeStates(stateRef.current, remote.state);
         pushedRef.current = remoteJson;
         stateRef.current = merged;
         setState(merged);
         pulledRef.current = true;
         applyMeta({ code, revision: remote.revision, role: joined.role });
+        rememberLeft(null);
         setStatus('synced');
         setLastSyncedAt(Date.now());
-        setPending(!sampleOnly && JSON.stringify(merged) !== remoteJson);
+        markPending(!replaced && JSON.stringify(merged) !== remoteJson);
         setNeedsClaim(false);
         const notes: string[] = [];
         if (joined.claimed) {
@@ -379,6 +417,9 @@ function useSharedRoster(
               ? `You claimed ${code}, so you are its admin.`
               : `Joined ${code} as a user.`,
           );
+        }
+        if (switching) {
+          notes.push(`This phone now follows ${code}. Nothing on ${previous} was changed.`);
         }
         if (sampleOnly) {
           notes.push(
@@ -391,7 +432,7 @@ function useSharedRoster(
         setError(err instanceof Error ? err.message : 'Could not open that shared event.');
       }
     },
-    [applyMeta, setState],
+    [applyMeta, leftCode, markPending, rememberLeft, setState],
   );
 
   const claimSharedEvent = useCallback(async (): Promise<void> => {
@@ -418,16 +459,19 @@ function useSharedRoster(
   }, [applyMeta, pullNow]);
 
   const leaveSharedEvent = useCallback((): void => {
+    // The list stays on this phone, but it is still that event's roster, so a
+    // later join to a different code has to replace it instead of merging it.
+    rememberLeft(metaRef.current?.code ?? null);
     applyMeta(null);
     pulledRef.current = false;
     pushedRef.current = '';
     setStatus('local');
-    setPending(false);
+    markPending(false);
     setError('');
     setNotice('');
     setNeedsClaim(false);
     setLastSyncedAt(undefined);
-  }, [applyMeta]);
+  }, [applyMeta, markPending, rememberLeft]);
 
   const syncNow = useCallback(async (): Promise<void> => {
     await pullNow();
@@ -450,11 +494,11 @@ function useSharedRoster(
 
     const serialized = JSON.stringify(normalise(state));
     if (serialized === pushedRef.current) {
-      setPending(false);
+      markPending(false);
       return;
     }
 
-    setPending(true);
+    markPending(true);
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {
       void pushNow();
@@ -473,17 +517,23 @@ function useSharedRoster(
 
     let cancelled = false;
     const first = async () => {
+      // pullNow opens pushing on success, so a failed first attempt is repaired
+      // by the poll rather than leaving this device unable to send.
       const ok = await pullNow();
       if (cancelled || !ok) return;
-      pulledRef.current = true;
       await pushNow();
     };
     void first();
 
     const poll = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
-        void pullNow();
-      }
+      if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+      void (async () => {
+        // A session whose first pull failed must still be able to send: the pull
+        // reopens the door, and this sends whatever was waiting behind it.
+        if (await pullNow()) {
+          if (pendingRef.current) await pushNow();
+        }
+      })();
     }, 15_000);
 
     const onOnline = () => {
@@ -512,8 +562,9 @@ function useSharedRoster(
       notice,
       role: meta?.role ?? null,
       needsClaim,
+      leftCode,
     }),
-    [meta, status, pending, lastSyncedAt, error, notice, needsClaim],
+    [meta, status, pending, lastSyncedAt, error, notice, needsClaim, leftCode],
   );
 
   // One stable object, so a sync status change does not hand every screen a new

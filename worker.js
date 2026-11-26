@@ -251,41 +251,35 @@ function clientIp(request) {
 }
 
 /**
- * Fixed-window counter in D1. The upsert is one atomic statement, so two parallel
- * attempts cannot both open a fresh window; the read afterwards can only see a
- * higher count, which makes the limit stricter rather than looser.
+ * Counts one attempt for every key. Each upsert is one atomic statement, so two
+ * parallel attempts cannot both open a fresh window.
  */
-async function noteAttempt(db, key, windowMs) {
+async function spendAttempts(db, checks) {
   const now = Date.now();
-  await db
-    .prepare(
-      `INSERT INTO auth_attempts (key, window_start, count) VALUES (?, ?, 1)
-       ON CONFLICT(key) DO UPDATE SET
-         count = CASE
-           WHEN excluded.window_start - auth_attempts.window_start >= ? THEN 1
-           ELSE auth_attempts.count + 1
-         END,
-         window_start = CASE
-           WHEN excluded.window_start - auth_attempts.window_start >= ? THEN excluded.window_start
-           ELSE auth_attempts.window_start
-         END`,
-    )
-    .bind(key, now, windowMs, windowMs)
-    .run();
-
-  const row = await db
-    .prepare('SELECT window_start, count FROM auth_attempts WHERE key = ?')
-    .bind(key)
-    .first();
-  const windowStart = row?.window_start ?? now;
-  if (windowStart === now) {
-    // First attempt of a new window: drop counters nobody has touched in days.
+  for (const { key, windowMs } of checks) {
     await db
-      .prepare('DELETE FROM auth_attempts WHERE window_start < ?')
-      .bind(now - 2 * 24 * 60 * 60 * 1000)
+      .prepare(
+        `INSERT INTO auth_attempts (key, window_start, count) VALUES (?, ?, 1)
+         ON CONFLICT(key) DO UPDATE SET
+           count = CASE
+             WHEN excluded.window_start - auth_attempts.window_start >= ? THEN 1
+             ELSE auth_attempts.count + 1
+           END,
+           window_start = CASE
+             WHEN excluded.window_start - auth_attempts.window_start >= ? THEN excluded.window_start
+             ELSE auth_attempts.window_start
+           END`,
+      )
+      .bind(key, now, windowMs, windowMs)
       .run();
   }
-  return { count: row?.count ?? 1, windowStart };
+
+  // Sweep counters for addresses and emails that never came back. It runs only
+  // on an attempt, so the table stays small and no timer is needed.
+  await db
+    .prepare('DELETE FROM auth_attempts WHERE window_start < ?')
+    .bind(now - 2 * 24 * 60 * 60 * 1000)
+    .run();
 }
 
 /** The count for a key in its current window, without spending an attempt. */
@@ -299,11 +293,6 @@ async function attemptCount(db, key, windowMs) {
   return { count: row.count, windowStart: row.window_start };
 }
 
-/** Spends one attempt for each key that did not succeed. */
-async function spendAttempts(db, checks) {
-  for (const check of checks) await noteAttempt(db, check.key, check.windowMs);
-}
-
 /** Returns a 429 response when any of the counters has reached its limit. */
 async function overLimit(db, checks) {
   for (const check of checks) {
@@ -313,14 +302,9 @@ async function overLimit(db, checks) {
         1,
         Math.ceil((state.windowStart + check.windowMs - Date.now()) / 1000),
       );
-      return new Response(JSON.stringify({ error: check.message }), {
-        status: 429,
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-          'retry-after': String(retryAfter),
-        },
-      });
+      const response = json({ error: check.message }, 429);
+      response.headers.set('retry-after', String(retryAfter));
+      return response;
     }
   }
   return null;

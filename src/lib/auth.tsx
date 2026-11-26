@@ -1,4 +1,12 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { API_BASE, ApiError } from './api';
 import type { Role } from './types';
 
@@ -45,6 +53,19 @@ export function saveSession(session: Session | null): void {
   // The sync engine listens for this, so a different account is checked against
   // the shared roster immediately instead of at the next poll.
   window.dispatchEvent(new Event('crusade-transport.auth-changed'));
+}
+
+export const SESSION_EXPIRED = 'crusade-transport.session-expired';
+
+/**
+ * A revoked or expired session must not leave the shared roster on screen — an
+ * admin resetting a password deletes every session — so drop it and let the app
+ * show the sign-in screen. The guard keeps a 401 storm to one sign-out.
+ */
+export function expireSession(): void {
+  if (!current) return;
+  saveSession(null);
+  window.dispatchEvent(new Event(SESSION_EXPIRED));
 }
 
 export function authHeaders(): Record<string, string> {
@@ -164,6 +185,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(() => loadSession());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  // A session the server no longer knows (reset elsewhere, or 30 days old) is
+  // not a network problem: say so instead of showing a stale roster.
+  useEffect(() => {
+    const onExpired = () => {
+      setSession(null);
+      setError('Your session ended. Sign in again.');
+    };
+    window.addEventListener(SESSION_EXPIRED, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED, onExpired);
+  }, []);
 
   const run = useCallback(async (action: () => Promise<Session>): Promise<boolean> => {
     setBusy(true);

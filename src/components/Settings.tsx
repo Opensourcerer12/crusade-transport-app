@@ -46,6 +46,9 @@ export default function SettingsScreen() {
   const { user, signOut } = useAuth();
   // A member still works the roster; only an admin changes how it is set up.
   const canManage = sync.role !== 'member';
+  // The code whose list is on this phone: the one it is on, or the one it stopped
+  // syncing but still holds the roster from.
+  const from = sync.code ?? sync.leftCode;
   const fileRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState('');
   const [joinCode, setJoinCode] = useState('');
@@ -63,10 +66,31 @@ export default function SettingsScreen() {
   };
 
   const join = () => {
-    if (!confirm(`Join ${joinCode}?\n\nIf nobody has claimed this code yet, you become its admin.`)) {
-      return;
+    const target = joinCode.trim().toUpperCase();
+    if (!from) {
+      const local = state.families.length
+        ? `\n\nThe ${state.families.length} families on this phone are added to ${target}, and its roster is added here.`
+        : '';
+      if (
+        !confirm(
+          `Join ${target}?\n\nIf nobody has claimed this code yet, you become its admin.${local}`,
+        )
+      ) {
+        return;
+      }
+    } else {
+      const unsent = sync.pending
+        ? `\n\nSome changes on this phone have not reached ${from} yet, and they will be dropped.`
+        : '';
+      if (
+        !confirm(
+          `Move this phone to ${target}?\n\nThe list here is replaced by ${target}'s roster. Nothing on ${from} changes, and any other devices on it stay on it.${unsent}`,
+        )
+      ) {
+        return;
+      }
     }
-    void joinSharedEvent(joinCode);
+    void joinSharedEvent(target);
   };
 
   const exportData = () => {
@@ -160,8 +184,8 @@ export default function SettingsScreen() {
                 </button>
               </div>
               <p className="hint">
-                Type this code on your other device under “Join a shared event”. Anyone holding the
-                code can read and change this roster.
+                Type this code on your other devices to put them on the same list. Anyone holding
+                the code can read and change this roster.
               </p>
               <p className="hint">
                 <SyncLine sync={sync} now={now} />
@@ -172,7 +196,7 @@ export default function SettingsScreen() {
                   onClick={() => {
                     if (
                       confirm(
-                        'Stop syncing on this device? The list stays here, but it will no longer match the shared roster.',
+                        'Stop syncing on this device? The list stays here and no longer matches the shared roster. To move to a different event instead, type its code below.',
                       )
                     ) {
                       leaveSharedEvent();
@@ -198,34 +222,51 @@ export default function SettingsScreen() {
               <p className="hint">
                 If nobody has claimed a code yet, the first person to join it becomes its admin.
               </p>
-              <div className="field">
-                <label htmlFor="join-code">Join a shared event</label>
-                <div className="row" style={{ gap: 6 }}>
-                  <input
-                    id="join-code"
-                    className="input"
-                    value={joinCode}
-                    onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
-                    placeholder="7KQ4MP"
-                    maxLength={6}
-                    autoCapitalize="characters"
-                    style={{
-                      maxWidth: 160,
-                      letterSpacing: '0.2em',
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                    }}
-                  />
-                  <button
-                    className="btn"
-                    onClick={join}
-                    disabled={sync.status === 'syncing' || joinCode.length !== 6}
-                  >
-                    Join
-                  </button>
-                </div>
-              </div>
             </div>
           )}
+          <div className="field" style={{ marginTop: 12 }}>
+            <label htmlFor="join-code">
+              {from ? 'Move this phone to a different event' : 'Join a shared event'}
+            </label>
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                id="join-code"
+                className="input"
+                value={joinCode}
+                onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
+                placeholder="7KQ4MP"
+                maxLength={6}
+                autoCapitalize="characters"
+                style={{
+                  maxWidth: 160,
+                  letterSpacing: '0.2em',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                }}
+              />
+              <button
+                className="btn"
+                onClick={join}
+                disabled={
+                  sync.status === 'syncing' ||
+                  joinCode.length !== 6 ||
+                  joinCode === sync.code
+                }
+              >
+                {from ? 'Move' : 'Join'}
+              </button>
+            </div>
+            {sync.code ? (
+              <span className="hint">
+                One code at a time: moving replaces the list on this phone with the code you type.
+                The event you are on now stays exactly as it is for everyone else on it.
+              </span>
+            ) : sync.leftCode ? (
+              <span className="hint">
+                This phone still holds the list from {sync.leftCode}, which is no longer shared.
+                Moving to another code replaces it here.
+              </span>
+            ) : null}
+          </div>
           {sync.notice ? (
             <div className="banner ok" style={{ marginTop: 12 }}>
               {sync.notice}
