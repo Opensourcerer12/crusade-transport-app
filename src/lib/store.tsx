@@ -10,6 +10,7 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react';
+import { hasSession } from './auth';
 import { detectIntent } from './whatsapp';
 import { emptyState, isSampleRoster, seedState, uid } from './seed';
 import { ApiError } from './api';
@@ -527,6 +528,8 @@ function useSharedRoster(
 
     const poll = window.setInterval(() => {
       if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+      // Signed out, every request would only 401: wait for a sign-in.
+      if (!hasSession()) return;
       void (async () => {
         // A session whose first pull failed must still be able to send: the pull
         // reopens the door, and this sends whatever was waiting behind it.

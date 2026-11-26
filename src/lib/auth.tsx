@@ -72,6 +72,11 @@ export function authHeaders(): Record<string, string> {
   return current ? { authorization: `Bearer ${current.token}` } : {};
 }
 
+/** Whether this device holds a session; signed out, there is nothing to sync. */
+export function hasSession(): boolean {
+  return current !== null;
+}
+
 async function call<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method,
