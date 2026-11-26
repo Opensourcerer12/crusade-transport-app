@@ -545,6 +545,64 @@ function invalidState(state) {
   return !state || typeof state !== 'object' || !Array.isArray(state.families);
 }
 
+const REMOVED_KINDS = [
+  {
+    list: 'families',
+    tombstones: 'familyTombstones',
+    blank: { name: '', phone: '', address: '', area: '', ownTransport: false, notes: '', members: [] },
+  },
+  { list: 'spots', tombstones: 'spotTombstones', blank: { name: '', area: '', notes: '' } },
+];
+
+const listOf = (value) => (Array.isArray(value) ? value : []);
+
+/**
+ * A deletion is carried by the record itself: `removed: true`. Devices used to
+ * settle removals by comparing their own clock with the roster they received,
+ * and the 1.5 app kept the ids in a separate list, so every roster is folded
+ * into that one shape here — on the way in and on the way out.
+ *
+ * This is also what stops an older app from reviving a removed household: its
+ * copy of that record is already marked removed, and a state that sends it back
+ * live is stored without it.
+ */
+function foldRemovals(state, previous) {
+  const next = { ...state };
+  for (const { list, tombstones, blank } of REMOVED_KINDS) {
+    const records = listOf(next[list]);
+    const gone = new Map();
+    // What the stored roster already knows is removed outranks the copy being
+    // written, so a device that still holds the household cannot revive it.
+    for (const source of [listOf(previous?.[list]), records]) {
+      for (const record of source) {
+        if (record && record.removed === true && typeof record.id === 'string') {
+          gone.set(record.id, record);
+        }
+      }
+    }
+    for (const source of [previous, next]) {
+      for (const id of listOf(source?.[tombstones])) {
+        if (typeof id === 'string' && !gone.has(id)) gone.set(id, null);
+      }
+    }
+    delete next[tombstones];
+    if (gone.size === 0) {
+      next[list] = records;
+      continue;
+    }
+    next[list] = records.filter(
+      (record) => record?.removed === true || !gone.has(record?.id),
+    );
+    // Keep the removed record in the roster, so every phone that reads it learns
+    // of the deletion even if it never saw the newer revision.
+    for (const [id, record] of gone) {
+      if (next[list].some((each) => each?.id === id)) continue;
+      next[list].push(record ?? { id, ...blank, updatedAt: 0, removed: true });
+    }
+  }
+  return next;
+}
+
 async function readEvent(db, code, role) {
   const row = await db
     .prepare('SELECT revision, state, updated_at FROM events WHERE code = ?')
@@ -557,7 +615,7 @@ async function readEvent(db, code, role) {
     code,
     revision: row.revision,
     updatedAt: row.updated_at,
-    state: JSON.parse(row.state),
+    state: foldRemovals(JSON.parse(row.state)),
     role,
   });
 }
@@ -616,27 +674,28 @@ async function joinEvent(db, code, user) {
 async function writeEvent(request, db, code) {
   const body = await request.json().catch(() => null);
   const baseRevision = body?.baseRevision;
-  const state = body?.state;
-  if (typeof baseRevision !== 'number' || invalidState(state)) {
+  const incoming = body?.state;
+  if (typeof baseRevision !== 'number' || invalidState(incoming)) {
     return json({ error: 'Send baseRevision and state.' }, 400);
   }
-  const payload = JSON.stringify(state);
-  if (payload.length > MAX_STATE_BYTES) {
-    return json({ error: 'That roster is too large to share.' }, 413);
-  }
-
   const current = await db
     .prepare('SELECT revision, state FROM events WHERE code = ?')
     .bind(code)
     .first();
   if (!current) return json({ error: 'No shared roster with that code.' }, 404);
 
+  const state = foldRemovals(incoming, JSON.parse(current.state));
+  const payload = JSON.stringify(state);
+  if (payload.length > MAX_STATE_BYTES) {
+    return json({ error: 'That roster is too large to share.' }, 413);
+  }
+
   if (current.revision !== baseRevision) {
     return json(
       {
         conflict: true,
         revision: current.revision,
-        state: JSON.parse(current.state),
+        state: foldRemovals(JSON.parse(current.state)),
       },
       409,
     );
@@ -660,7 +719,7 @@ async function writeEvent(request, db, code) {
       {
         conflict: true,
         revision: latest.revision,
-        state: JSON.parse(latest.state),
+        state: foldRemovals(JSON.parse(latest.state)),
       },
       409,
     );

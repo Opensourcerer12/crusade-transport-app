@@ -91,12 +91,10 @@ export function normalise(input: AppState): AppState {
     })),
     messages: [...(input.messages ?? [])],
     messageTombstones: tombstoneList(input.messageTombstones),
-    familyTombstones: tombstoneList(input.familyTombstones),
-    spotTombstones: tombstoneList(input.spotTombstones),
   };
 }
 
-function mergeRecords<T extends { id: string; updatedAt?: number }>(
+function mergeRecords<T extends { id: string; updatedAt?: number; removed?: boolean }>(
   local: T[],
   remote: T[],
 ): T[] {
@@ -108,6 +106,15 @@ function mergeRecords<T extends { id: string; updatedAt?: number }>(
       records.set(record.id, record);
       continue;
     }
+    // A deletion arrives as the record itself, marked `removed`, and outranks
+    // any live copy whatever the times say: two devices used to settle a
+    // removal by comparing wall clocks, so a phone running a few minutes fast
+    // kept bringing its copy back.
+    if (existing.removed !== true && record.removed === true) {
+      records.set(record.id, record);
+      continue;
+    }
+    if (existing.removed === true) continue;
     if (stamp(record.updatedAt) > stamp(existing.updatedAt)) {
       records.set(record.id, record);
     }
@@ -132,17 +139,6 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
     ...(mine.messageTombstones ?? []),
     ...(theirs.messageTombstones ?? []),
   ]);
-  // A household removed on either device stays removed. Choosing by
-  // `updatedAt` alone lets a phone whose clock is a few minutes fast keep
-  // resurrecting its copy, which looks like "deleting does nothing".
-  const goneFamilies = new Set<string>([
-    ...(mine.familyTombstones ?? []),
-    ...(theirs.familyTombstones ?? []),
-  ]);
-  const goneSpots = new Set<string>([
-    ...(mine.spotTombstones ?? []),
-    ...(theirs.spotTombstones ?? []),
-  ]);
   const messages = new Map<string, AppState['messages'][number]>();
   for (const message of [...theirs.messages, ...mine.messages]) {
     if (cleared.has(message.id)) continue;
@@ -152,16 +148,10 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
   return {
     version: 1,
     settings,
-    families: mergeRecords<Family>(mine.families, theirs.families).filter(
-      (family) => !goneFamilies.has(family.id),
-    ),
-    spots: mergeRecords<MeetingSpot>(mine.spots, theirs.spots).filter(
-      (spot) => !goneSpots.has(spot.id),
-    ),
+    families: mergeRecords<Family>(mine.families, theirs.families),
+    spots: mergeRecords<MeetingSpot>(mine.spots, theirs.spots),
     messages: [...messages.values()].sort((a, b) => (a.at < b.at ? 1 : -1)),
     messageTombstones: [...cleared],
-    familyTombstones: [...goneFamilies],
-    spotTombstones: [...goneSpots],
   };
 }
 

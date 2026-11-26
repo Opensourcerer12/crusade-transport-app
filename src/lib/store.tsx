@@ -49,19 +49,6 @@ const tombstonedMessages = (current: AppState, id: string): string[] => [
   id,
 ];
 
-/** Same idea for households and landmarks, whose removal is merged by id. */
-const withTombstone = (list: string[] | undefined, id: string): string[] => [
-  ...(list ?? []).filter((other) => other !== id),
-  id,
-];
-
-/** A record that is saved again stops being a tombstone. */
-const withoutTombstone = (list: string[] | undefined, id: string): string[] =>
-  (list ?? []).filter((other) => other !== id);
-
-const idsOf = (value: unknown): string[] =>
-  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
-
 function load(): AppState {
   try {
     const raw = localStorage.getItem(KEY);
@@ -79,8 +66,6 @@ function load(): AppState {
       messageTombstones: Array.isArray(parsed.messageTombstones)
         ? parsed.messageTombstones.filter((id): id is string => typeof id === 'string')
         : [],
-      familyTombstones: idsOf(parsed.familyTombstones),
-      spotTombstones: idsOf(parsed.spotTombstones),
     };
   } catch {
     return seedState();
@@ -536,15 +521,12 @@ function useSharedRoster(
     // also reopens pushing, so a device whose first attempt failed recovers.
     const refresh = async () => {
       if (cancelled || !hasSession()) return;
-      if ((await pullNow()) && pendingRef.current) await pushNow();
+      // After a reload this device may hold edits it never managed to send.
+      const first = !pushedRef.current;
+      if (!(await pullNow())) return;
+      if (pendingRef.current || first) await pushNow();
     };
-
-    const first = async () => {
-      const ok = await pullNow();
-      if (cancelled || !ok) return;
-      await pushNow();
-    };
-    void first();
+    void refresh();
 
     const poll = window.setInterval(() => {
       // Deliberately no `navigator.onLine` test here. Inside the installed
@@ -661,7 +643,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             families: exists
               ? current.families.map((f) => (f.id === family.id ? next : f))
               : [next, ...current.families],
-            familyTombstones: withoutTombstone(current.familyTombstones, family.id),
           };
         }),
       deleteFamily: (id) =>
@@ -670,7 +651,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           families: current.families.map((f) =>
             f.id === id ? { ...f, removed: true, updatedAt: Date.now() } : f,
           ),
-          familyTombstones: withTombstone(current.familyTombstones, id),
         })),
       setAttendance: (familyId, memberId, attendance) =>
         setState((current) => ({
@@ -730,7 +710,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             spots: exists
               ? current.spots.map((s) => (s.id === spot.id ? next : s))
               : [...current.spots, next],
-            spotTombstones: withoutTombstone(current.spotTombstones, spot.id),
           };
         }),
       deleteSpot: (id) =>
@@ -739,7 +718,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           spots: current.spots.map((s) =>
             s.id === id ? { ...s, removed: true, updatedAt: Date.now() } : s,
           ),
-          spotTombstones: withTombstone(current.spotTombstones, id),
         })),
       logMessage: (input) => {
         const family = visible.families.find((f) => f.id === input.familyId);
@@ -797,8 +775,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((current) => {
           const at = Date.now();
           const empty = emptyState();
-          // Tombstones rather than plain absence, so the cleared households and
-          // landmarks stay cleared after merging with the other devices.
+          // Every household and landmark is marked removed rather than dropped,
+          // so the clear stays cleared after merging with the other devices.
           return {
             ...empty,
             settings: { ...empty.settings, updatedAt: at },
@@ -813,18 +791,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               ...new Set([
                 ...(current.messageTombstones ?? []),
                 ...current.messages.map((message) => message.id),
-              ]),
-            ],
-            familyTombstones: [
-              ...new Set([
-                ...(current.familyTombstones ?? []),
-                ...current.families.map((family) => family.id),
-              ]),
-            ],
-            spotTombstones: [
-              ...new Set([
-                ...(current.spotTombstones ?? []),
-                ...current.spots.map((spot) => spot.id),
               ]),
             ],
           };

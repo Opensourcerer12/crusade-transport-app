@@ -27,7 +27,10 @@ export interface Family {
   members: Member[];
   /** Local edit time, used to merge two devices' copies. */
   updatedAt?: number;
-  /** Tombstone: removed here, so it stays removed after a merge. */
+  /**
+   * Removed here. The flag travels with the record, so a deletion survives a
+   * merge with another device whatever that device's clock says.
+   */
   removed?: boolean;
 }
 
@@ -39,6 +42,7 @@ export interface MeetingSpot {
   lng?: number;
   notes: string;
   updatedAt?: number;
+  /** Removed here, and it stays removed after a merge. */
   removed?: boolean;
 }
 
@@ -85,13 +89,6 @@ export interface AppState {
   messages: InboxMessage[];
   /** Cleared messages stay gone after a merge with another device. */
   messageTombstones?: string[];
-  /**
-   * Removed households and meet-up points, by id. A removal is remembered
-   * separately from the record so a device whose clock runs ahead cannot bring
-   * the record back by having a newer `updatedAt`.
-   */
-  familyTombstones?: string[];
-  spotTombstones?: string[];
 }
 
 export const ATTENDANCE_LABEL: Record<Attendance, string> = {
