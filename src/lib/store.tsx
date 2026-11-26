@@ -49,6 +49,19 @@ const tombstonedMessages = (current: AppState, id: string): string[] => [
   id,
 ];
 
+/** Same idea for households and landmarks, whose removal is merged by id. */
+const withTombstone = (list: string[] | undefined, id: string): string[] => [
+  ...(list ?? []).filter((other) => other !== id),
+  id,
+];
+
+/** A record that is saved again stops being a tombstone. */
+const withoutTombstone = (list: string[] | undefined, id: string): string[] =>
+  (list ?? []).filter((other) => other !== id);
+
+const idsOf = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+
 function load(): AppState {
   try {
     const raw = localStorage.getItem(KEY);
@@ -66,6 +79,8 @@ function load(): AppState {
       messageTombstones: Array.isArray(parsed.messageTombstones)
         ? parsed.messageTombstones.filter((id): id is string => typeof id === 'string')
         : [],
+      familyTombstones: idsOf(parsed.familyTombstones),
+      spotTombstones: idsOf(parsed.spotTombstones),
     };
   } catch {
     return seedState();
@@ -507,7 +522,7 @@ function useSharedRoster(
     return () => window.clearTimeout(timerRef.current);
   }, [state, pushNow]);
 
-  // Pull once when a code is set, then poll while the tab is visible.
+  // Pull once when a code is set, then poll while the app is on screen.
   const code = meta?.code ?? null;
   useEffect(() => {
     if (!code) {
@@ -517,9 +532,14 @@ function useSharedRoster(
     }
 
     let cancelled = false;
+    // Read the server, then send anything still waiting here. A pull that works
+    // also reopens pushing, so a device whose first attempt failed recovers.
+    const refresh = async () => {
+      if (cancelled || !hasSession()) return;
+      if ((await pullNow()) && pendingRef.current) await pushNow();
+    };
+
     const first = async () => {
-      // pullNow opens pushing on success, so a failed first attempt is repaired
-      // by the poll rather than leaving this device unable to send.
       const ok = await pullNow();
       if (cancelled || !ok) return;
       await pushNow();
@@ -527,31 +547,37 @@ function useSharedRoster(
     void first();
 
     const poll = window.setInterval(() => {
-      if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+      // Deliberately no `navigator.onLine` test here. Inside the installed
+      // Android app that property only repeats what the WebView was told by
+      // hand, so it can sit on "offline" and switch syncing off for good. A
+      // request that cannot go out fails on its own and shows as offline.
+      if (document.visibilityState !== 'visible') return;
       // Signed out, every request would only 401: wait for a sign-in.
       if (!hasSession()) return;
-      void (async () => {
-        // A session whose first pull failed must still be able to send: the pull
-        // reopens the door, and this sends whatever was waiting behind it.
-        if (await pullNow()) {
-          if (pendingRef.current) await pushNow();
-        }
-      })();
+      void refresh();
     }, 15_000);
 
-    const onOnline = () => {
-      void (async () => {
-        const ok = await pullNow();
-        if (ok) pulledRef.current = true;
-        await pushNow();
-      })();
+    // Coming back to the app is exactly when its owner looks at the list, so
+    // read the roster at once instead of up to fifteen seconds later.
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        // Background timers are throttled, so a finished edit is sent now
+        // rather than left waiting until the app is opened again.
+        if (pendingRef.current) void pushNow();
+        return;
+      }
+      void refresh();
     };
 
-    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onVisibility);
+    window.addEventListener('online', onVisibility);
     return () => {
       cancelled = true;
       window.clearInterval(poll);
-      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onVisibility);
+      window.removeEventListener('online', onVisibility);
     };
   }, [code, pullNow, pushNow]);
 
@@ -635,6 +661,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             families: exists
               ? current.families.map((f) => (f.id === family.id ? next : f))
               : [next, ...current.families],
+            familyTombstones: withoutTombstone(current.familyTombstones, family.id),
           };
         }),
       deleteFamily: (id) =>
@@ -643,6 +670,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           families: current.families.map((f) =>
             f.id === id ? { ...f, removed: true, updatedAt: Date.now() } : f,
           ),
+          familyTombstones: withTombstone(current.familyTombstones, id),
         })),
       setAttendance: (familyId, memberId, attendance) =>
         setState((current) => ({
@@ -702,6 +730,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             spots: exists
               ? current.spots.map((s) => (s.id === spot.id ? next : s))
               : [...current.spots, next],
+            spotTombstones: withoutTombstone(current.spotTombstones, spot.id),
           };
         }),
       deleteSpot: (id) =>
@@ -710,6 +739,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           spots: current.spots.map((s) =>
             s.id === id ? { ...s, removed: true, updatedAt: Date.now() } : s,
           ),
+          spotTombstones: withTombstone(current.spotTombstones, id),
         })),
       logMessage: (input) => {
         const family = visible.families.find((f) => f.id === input.familyId);
@@ -783,6 +813,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               ...new Set([
                 ...(current.messageTombstones ?? []),
                 ...current.messages.map((message) => message.id),
+              ]),
+            ],
+            familyTombstones: [
+              ...new Set([
+                ...(current.familyTombstones ?? []),
+                ...current.families.map((family) => family.id),
+              ]),
+            ],
+            spotTombstones: [
+              ...new Set([
+                ...(current.spotTombstones ?? []),
+                ...current.spots.map((spot) => spot.id),
               ]),
             ],
           };

@@ -85,6 +85,13 @@ export interface AppState {
   messages: InboxMessage[];
   /** Cleared messages stay gone after a merge with another device. */
   messageTombstones?: string[];
+  /**
+   * Removed households and meet-up points, by id. A removal is remembered
+   * separately from the record so a device whose clock runs ahead cannot bring
+   * the record back by having a newer `updatedAt`.
+   */
+  familyTombstones?: string[];
+  spotTombstones?: string[];
 }
 
 export const ATTENDANCE_LABEL: Record<Attendance, string> = {

@@ -91,6 +91,8 @@ export function normalise(input: AppState): AppState {
     })),
     messages: [...(input.messages ?? [])],
     messageTombstones: tombstoneList(input.messageTombstones),
+    familyTombstones: tombstoneList(input.familyTombstones),
+    spotTombstones: tombstoneList(input.spotTombstones),
   };
 }
 
@@ -130,6 +132,17 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
     ...(mine.messageTombstones ?? []),
     ...(theirs.messageTombstones ?? []),
   ]);
+  // A household removed on either device stays removed. Choosing by
+  // `updatedAt` alone lets a phone whose clock is a few minutes fast keep
+  // resurrecting its copy, which looks like "deleting does nothing".
+  const goneFamilies = new Set<string>([
+    ...(mine.familyTombstones ?? []),
+    ...(theirs.familyTombstones ?? []),
+  ]);
+  const goneSpots = new Set<string>([
+    ...(mine.spotTombstones ?? []),
+    ...(theirs.spotTombstones ?? []),
+  ]);
   const messages = new Map<string, AppState['messages'][number]>();
   for (const message of [...theirs.messages, ...mine.messages]) {
     if (cleared.has(message.id)) continue;
@@ -139,10 +152,16 @@ export function mergeStates(local: AppState, remote: AppState): AppState {
   return {
     version: 1,
     settings,
-    families: mergeRecords<Family>(mine.families, theirs.families),
-    spots: mergeRecords<MeetingSpot>(mine.spots, theirs.spots),
+    families: mergeRecords<Family>(mine.families, theirs.families).filter(
+      (family) => !goneFamilies.has(family.id),
+    ),
+    spots: mergeRecords<MeetingSpot>(mine.spots, theirs.spots).filter(
+      (spot) => !goneSpots.has(spot.id),
+    ),
     messages: [...messages.values()].sort((a, b) => (a.at < b.at ? 1 : -1)),
     messageTombstones: [...cleared],
+    familyTombstones: [...goneFamilies],
+    spotTombstones: [...goneSpots],
   };
 }
 

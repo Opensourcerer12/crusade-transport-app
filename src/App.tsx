@@ -103,6 +103,14 @@ export default function App() {
         </header>
 
         <main className="content">
+          {/* A roster that stopped reaching the server would otherwise look
+              perfectly fine on this device, so say it on every screen. */}
+          {sync.code && (sync.status === 'error' || sync.status === 'offline') ? (
+            <div className="banner warn" style={{ marginBottom: 12 }}>
+              <strong>Not synced.</strong>{' '}
+              {sync.error || 'This list has not reached the other devices yet.'}
+            </div>
+          ) : null}
           {tab === 'overview' ? <Dashboard onNavigate={setTab} /> : null}
           {tab === 'families' ? <Families /> : null}
           {tab === 'coming' ? <AttendanceScreen /> : null}
