@@ -1,0 +1,94 @@
+{
+  "base": "https://crusade-transport-75kg9y.freebuff.site",
+  "event": "PNUY47",
+  "run": "MWYRG81F",
+  "at": "2026-11-27T09:10:08.996Z",
+  "failed": 2,
+  "results": [
+    {
+      "name": "account A created",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "A creates an event and is admin",
+      "ok": true,
+      "detail": "PNUY47 rev 1"
+    },
+    {
+      "name": "account B created",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "B joins as pending",
+      "ok": true,
+      "detail": "{\"code\":\"PNUY47\",\"status\":\"pending\",\"claimed\":false}"
+    },
+    {
+      "name": "pending B cannot read the roster",
+      "ok": true,
+      "detail": "HTTP 403"
+    },
+    {
+      "name": "admin sees B waiting",
+      "ok": true,
+      "detail": "handover-b-mwyrg81f@crusade.test"
+    },
+    {
+      "name": "admin approves B",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "name": "approved B can read the roster",
+      "ok": true,
+      "detail": "rev 1"
+    },
+    {
+      "name": "B pushes an edit",
+      "ok": true,
+      "detail": "rev 2"
+    },
+    {
+      "name": "A pulls B's edit",
+      "ok": true,
+      "detail": "A sees arrived"
+    },
+    {
+      "name": "stale write returns 409 + the server copy",
+      "ok": true,
+      "detail": "HTTP 409, rev 2"
+    },
+    {
+      "name": "A retries with the merge and succeeds",
+      "ok": true,
+      "detail": "rev 3"
+    },
+    {
+      "name": "A deletes a household",
+      "ok": true,
+      "detail": "rev 4"
+    },
+    {
+      "name": "B receives the removal as a tombstone",
+      "ok": true,
+      "detail": "removed=true"
+    },
+    {
+      "name": "a live copy cannot revive a deleted household",
+      "ok": true,
+      "detail": "removed=true"
+    },
+    {
+      "name": "merge keeps edits to two different members of one household",
+      "ok": false,
+      "detail": "one edit was dropped (whole-record last-writer-wins)"
+    },
+    {
+      "name": "a slow clock cannot lose a later edit",
+      "ok": false,
+      "detail": "name now \"Household\", updatedAt 61000"
+    }
+  ]
+}
