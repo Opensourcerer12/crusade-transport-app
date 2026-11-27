@@ -29,6 +29,11 @@ npm run build      # typecheck, then a static build into dist/
   D1 table named `events`. Each push carries a revision number; if another
   device wrote first, the app merges both copies (`src/lib/sync.ts`) instead of
   overwriting them.
+- A code is an invite. The first account on a code nobody has claimed becomes its
+  admin; every later join waits as `pending` until an admin approves it in
+  Settings → Who has access, so a guessed or overheard code shows no names,
+  phone numbers or addresses. Join attempts are rate limited per network and per
+  account.
 - Without the `DB` binding the app still runs, and the Shared roster pane says
   sharing is unavailable.
 

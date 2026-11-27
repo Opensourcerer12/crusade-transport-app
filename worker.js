@@ -36,6 +36,11 @@ const RESET_WINDOW_MS = 60 * 60_000;
 const RESET_ATTEMPTS_PER_IP = 20;
 const RESET_ATTEMPTS_PER_EMAIL = 5;
 const RESET_CODE_MINUTES = 60;
+// Joining costs one cheap read, so code guessing is stopped by counting attempts
+// per network and per account instead of by making the call expensive.
+const JOIN_WINDOW_MS = 15 * 60_000;
+const JOIN_ATTEMPTS_PER_IP = 20;
+const JOIN_ATTEMPTS_PER_USER = 10;
 
 const encoder = new TextEncoder();
 
@@ -172,11 +177,20 @@ async function ensureSchema(db) {
          code TEXT NOT NULL,
          user_id TEXT NOT NULL,
          role TEXT NOT NULL,
+         status TEXT NOT NULL DEFAULT 'active',
          joined_at TEXT NOT NULL,
          PRIMARY KEY (code, user_id)
        )`,
     )
     .run();
+  // Everyone who joined before approval existed is already a member.
+  try {
+    await db
+      .prepare("ALTER TABLE event_members ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+      .run();
+  } catch {
+    /* the column is already there */
+  }
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS auth_attempts (
@@ -238,10 +252,20 @@ async function currentUser(request, db) {
 
 function membership(db, code, userId) {
   return db
-    .prepare('SELECT role FROM event_members WHERE code = ? AND user_id = ?')
+    .prepare('SELECT role, status FROM event_members WHERE code = ? AND user_id = ?')
     .bind(code, userId)
     .first();
 }
+
+/** Only an approved member may read or write the roster. */
+function activeMembership(db, code, userId) {
+  return db
+    .prepare("SELECT role FROM event_members WHERE code = ? AND user_id = ? AND status = 'active'")
+    .bind(code, userId)
+    .first();
+}
+
+const memberStatus = (value) => (value === 'pending' ? 'pending' : 'active');
 
 function clientIp(request) {
   const direct = request.headers.get('CF-Connecting-IP');
@@ -649,26 +673,70 @@ async function createEvent(request, db, user) {
   return json({ error: 'Could not create a code. Try again.' }, 500);
 }
 
-async function joinEvent(db, code, user) {
+/**
+ * A code is an invite, not a key. An account that joins a roster nobody has
+ * claimed (every roster made before accounts existed) becomes its admin, because
+ * there is nobody else to approve it. After that a join waits as `pending` until
+ * an admin accepts it, and only then can the account read the roster.
+ */
+async function joinEvent(request, db, code, user) {
+  const network = { key: `join:ip:${clientIp(request)}`, windowMs: JOIN_WINDOW_MS };
+  const perUser = { key: `join:user:${user.id}`, windowMs: JOIN_WINDOW_MS };
+  const limited = await overLimit(db, [
+    {
+      ...network,
+      limit: JOIN_ATTEMPTS_PER_IP,
+      message: 'Too many join attempts from this network. Wait a few minutes and try again.',
+    },
+    {
+      ...perUser,
+      limit: JOIN_ATTEMPTS_PER_USER,
+      message: 'Too many codes tried from this account. Wait a few minutes and try again.',
+    },
+  ]);
+  if (limited) return limited;
+  await spendAttempts(db, [network, perUser]);
+
   const event = await db.prepare('SELECT code FROM events WHERE code = ?').bind(code).first();
   if (!event) return json({ error: 'No shared roster with that code.' }, 404);
 
   const mine = await membership(db, code, user.id);
-  if (mine) return json({ code, role: mine.role, claimed: false });
+  if (mine) {
+    // Asking again is also how a phone checks whether an admin has decided yet.
+    const status = memberStatus(mine.status);
+    return json({
+      code,
+      role: status === 'active' ? mine.role : undefined,
+      status,
+      claimed: false,
+    });
+  }
 
-  // A code nobody has claimed — every roster made before accounts existed — makes
-  // its first claimer the admin. The app asks before calling this, so that is
-  // never a silent promotion in the background.
-  const count = await db
-    .prepare('SELECT COUNT(*) AS total FROM event_members WHERE code = ?')
+  const active = await db
+    .prepare("SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND status = 'active'")
     .bind(code)
     .first();
-  const role = (count?.total ?? 0) === 0 ? 'admin' : 'member';
+  const unclaimed = (active?.total ?? 0) === 0;
+  const role = unclaimed ? 'admin' : 'member';
+  const status = unclaimed ? 'active' : 'pending';
   await db
-    .prepare('INSERT INTO event_members (code, user_id, role, joined_at) VALUES (?, ?, ?, ?)')
-    .bind(code, user.id, role, new Date().toISOString())
+    .prepare(
+      'INSERT INTO event_members (code, user_id, role, status, joined_at) VALUES (?, ?, ?, ?, ?)',
+    )
+    .bind(code, user.id, role, status, new Date().toISOString())
     .run();
-  return json({ code, role, claimed: true });
+  return json({ code, role: unclaimed ? role : undefined, status, claimed: unclaimed });
+}
+
+/**
+ * Where a join request stands. It reads only this account's own row, so it can
+ * never be used to find out whether a code exists.
+ */
+async function joinStatus(db, code, user) {
+  const mine = await membership(db, code, user.id);
+  if (!mine) return json({ status: 'none' });
+  const status = memberStatus(mine.status);
+  return json({ status, role: status === 'active' ? mine.role : undefined });
 }
 
 async function writeEvent(request, db, code) {
@@ -731,10 +799,12 @@ async function writeEvent(request, db, code) {
 async function listMembers(db, code) {
   const rows = await db
     .prepare(
-      `SELECT m.user_id, m.role, m.joined_at, u.name, u.email
+      `SELECT m.user_id, m.role, m.status, m.joined_at, u.name, u.email
          FROM event_members m JOIN users u ON u.id = m.user_id
         WHERE m.code = ?
-        ORDER BY CASE m.role WHEN 'admin' THEN 0 ELSE 1 END, u.name`,
+        ORDER BY CASE m.status WHEN 'pending' THEN 1 ELSE 0 END,
+                 CASE m.role WHEN 'admin' THEN 0 ELSE 1 END,
+                 u.name`,
     )
     .bind(code)
     .all();
@@ -744,9 +814,23 @@ async function listMembers(db, code) {
       name: row.name,
       email: row.email,
       role: row.role,
+      status: memberStatus(row.status),
       joinedAt: row.joined_at,
     })),
   });
+}
+
+async function approveMember(db, code, userId, actorRole) {
+  if (actorRole !== 'admin') {
+    return json({ error: 'Only an admin can approve who joins.' }, 403);
+  }
+  const target = await membership(db, code, userId);
+  if (!target) return json({ error: 'That person has not asked to join.' }, 404);
+  await db
+    .prepare("UPDATE event_members SET status = 'active' WHERE code = ? AND user_id = ?")
+    .bind(code, userId)
+    .run();
+  return json({ ok: true, status: 'active' });
 }
 
 async function setMemberRole(request, db, code, userId, actorRole) {
@@ -761,10 +845,15 @@ async function setMemberRole(request, db, code, userId, actorRole) {
 
   const target = await membership(db, code, userId);
   if (!target) return json({ error: 'That person is not on this event.' }, 404);
+  if (memberStatus(target.status) !== 'active') {
+    return json({ error: 'Approve that person before changing their role.' }, 400);
+  }
 
   if (role === 'member' && target.role === 'admin') {
     const admins = await db
-      .prepare("SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND role = 'admin'")
+      .prepare(
+        "SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND role = 'admin' AND status = 'active'",
+      )
       .bind(code)
       .first();
     if ((admins?.total ?? 0) <= 1) {
@@ -790,7 +879,9 @@ async function removeMember(db, code, userId, actorId, actorRole) {
   // that leaves the event unclaimed, so the next person to claim it runs it.
   if (target.role === 'admin' && userId !== actorId) {
     const admins = await db
-      .prepare("SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND role = 'admin'")
+      .prepare(
+        "SELECT COUNT(*) AS total FROM event_members WHERE code = ? AND role = 'admin' AND status = 'active'",
+      )
       .bind(code)
       .first();
     if ((admins?.total ?? 0) <= 1) {
@@ -838,15 +929,26 @@ async function handle(request, url, env, user) {
   if (resetMatch) {
     if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
     const code = resetMatch[1].toUpperCase();
-    const mine = await membership(db, code, user.id);
+    const mine = await activeMembership(db, code, user.id);
     if (!mine) return json({ error: 'Join this code first.' }, 403);
     return issueResetCode(db, code, resetMatch[2], user.id, mine.role);
+  }
+
+  const approveMatch = path.match(
+    /^\/api\/event\/([A-Za-z0-9]{6})\/members\/([A-Za-z0-9-]{1,64})\/approve$/,
+  );
+  if (approveMatch) {
+    if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    const code = approveMatch[1].toUpperCase();
+    const mine = await activeMembership(db, code, user.id);
+    if (!mine) return json({ error: 'Join this code first.' }, 403);
+    return approveMember(db, code, approveMatch[2], mine.role);
   }
 
   const membersMatch = path.match(/^\/api\/event\/([A-Za-z0-9]{6})\/members(?:\/([A-Za-z0-9-]{1,64}))?$/);
   if (membersMatch) {
     const code = membersMatch[1].toUpperCase();
-    const mine = await membership(db, code, user.id);
+    const mine = await activeMembership(db, code, user.id);
     if (!mine) return json({ error: 'Join this code first.' }, 403);
     const targetId = membersMatch[2];
     if (!targetId) {
@@ -860,8 +962,10 @@ async function handle(request, url, env, user) {
 
   const joinMatch = path.match(/^\/api\/event\/([A-Za-z0-9]{6})\/join$/);
   if (joinMatch) {
-    if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
-    return joinEvent(db, joinMatch[1].toUpperCase(), user);
+    const code = joinMatch[1].toUpperCase();
+    if (method === 'POST') return joinEvent(request, db, code, user);
+    if (method === 'GET') return joinStatus(db, code, user);
+    return json({ error: 'Method not allowed' }, 405);
   }
 
   const match = path.match(/^\/api\/event\/([A-Za-z0-9]{6})$/);
@@ -869,6 +973,15 @@ async function handle(request, url, env, user) {
     const code = match[1].toUpperCase();
     const mine = await membership(db, code, user.id);
     if (!mine) return json({ error: 'Join this code first.' }, 403);
+    if (memberStatus(mine.status) !== 'active') {
+      return json(
+        {
+          error: `An admin on ${code} must approve this account before it can read the roster.`,
+          pending: true,
+        },
+        403,
+      );
+    }
     if (method === 'GET') return readEvent(db, code, mine.role);
     if (method === 'PUT') return writeEvent(request, db, code);
     return json({ error: 'Method not allowed' }, 405);

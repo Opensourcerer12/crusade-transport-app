@@ -10,21 +10,25 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react';
-import { hasSession } from './auth';
+import { hasSession, loadSession } from './auth';
 import { detectIntent } from './whatsapp';
 import { emptyState, isSampleRoster, seedState, uid } from './seed';
 import { ApiError } from './api';
 import {
   createEvent,
   joinEvent,
+  joinStatus,
   loadLeftCode,
+  loadPendingJoin,
   loadSyncMeta,
   mergeStates,
   normalise,
   pullEvent,
   pushState,
   saveLeftCode,
+  savePendingJoin,
   saveSyncMeta,
+  type PendingJoin,
   type SyncMeta,
   type SyncStatus,
 } from './sync';
@@ -48,6 +52,12 @@ const tombstonedMessages = (current: AppState, id: string): string[] => [
   ...(current.messageTombstones ?? []).filter((other) => other !== id),
   id,
 ];
+
+/** A join request belongs to the account that sent it, not to the phone. */
+function pendingJoinForThisAccount(): PendingJoin | null {
+  const saved = loadPendingJoin();
+  return saved && saved.userId === loadSession()?.user.id ? saved : null;
+}
 
 function load(): AppState {
   try {
@@ -95,6 +105,8 @@ export interface SyncInfo {
    * screen can warn that joining another code replaces that list.
    */
   leftCode: string | null;
+  /** A code this account asked to join and is still waiting for approval on. */
+  pendingCode: string | null;
 }
 
 /** The calls that move this device between shared rosters. */
@@ -104,6 +116,10 @@ interface SyncActions {
   joinSharedEvent: (code: string) => Promise<void>;
   /** Claims the code this device already holds, after the user confirms. */
   claimSharedEvent: () => Promise<void>;
+  /** Asks the server whether an admin has approved the waiting request. */
+  checkPendingJoin: () => Promise<void>;
+  /** Stops waiting on this phone; the request itself stays with the admin. */
+  cancelPendingJoin: () => void;
   /** Stops sharing: the list stays on this phone as a device-only roster. */
   leaveSharedEvent: () => void;
   syncNow: () => Promise<void>;
@@ -209,12 +225,14 @@ function useSharedRoster(
   const [status, setStatus] = useState<SyncStatus>(() => (loadSyncMeta() ? 'synced' : 'local'));
   const [pending, setPending] = useState(false);
   const [leftCode, setLeftCode] = useState<string | null>(loadLeftCode);
+  const [pendingJoin, setPendingJoin] = useState<PendingJoin | null>(pendingJoinForThisAccount);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>(undefined);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [needsClaim, setNeedsClaim] = useState(false);
 
   const metaRef = useRef<SyncMeta | null>(meta);
+  const pendingJoinRef = useRef<PendingJoin | null>(pendingJoin);
   const stateRef = useRef(state);
   const pushedRef = useRef('');
   const pulledRef = useRef(false);
@@ -232,6 +250,12 @@ function useSharedRoster(
   const rememberLeft = useCallback((code: string | null) => {
     saveLeftCode(code);
     setLeftCode(code);
+  }, []);
+
+  const rememberPendingJoin = useCallback((next: PendingJoin | null) => {
+    pendingJoinRef.current = next;
+    savePendingJoin(next);
+    setPendingJoin(next);
   }, []);
 
   const applyMeta = useCallback((next: SyncMeta | null) => {
@@ -278,7 +302,18 @@ function useSharedRoster(
       }
     } catch (err) {
       if (metaRef.current?.code !== current.code) return;
-      if (err instanceof ApiError && err.status === 403) setNeedsClaim(true);
+      if (err instanceof ApiError && err.status === 403) {
+        if (err.data?.pending === true) {
+          // The account is on the event but not approved yet, so there is
+          // nothing to push and nothing to explain away.
+          rememberPendingJoin({ code: current.code, userId: loadSession()?.user.id ?? '' });
+          setNeedsClaim(false);
+          setStatus('synced');
+          setError('');
+          return;
+        }
+        setNeedsClaim(true);
+      }
       setStatus(navigator.onLine === false ? 'offline' : 'error');
       setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
       markPending(true);
@@ -291,11 +326,13 @@ function useSharedRoster(
         }, 1500);
       }
     }
-  }, [applyMeta, markPending, setState]);
+  }, [applyMeta, markPending, rememberPendingJoin, setState]);
 
   const pullNow = useCallback(async (): Promise<boolean> => {
     const current = metaRef.current;
     if (!current) return false;
+    // A waiting request has no roster to read yet; asking again would only 403.
+    if (pendingJoinRef.current?.code === current.code) return false;
     try {
       const remote = await pullEvent(current.code);
       // A switch to another code while this poll was in flight must not write the
@@ -335,6 +372,13 @@ function useSharedRoster(
     } catch (err) {
       if (metaRef.current?.code !== current.code) return false;
       if (err instanceof ApiError && err.status === 403) {
+        if (err.data?.pending === true) {
+          rememberPendingJoin({ code: current.code, userId: loadSession()?.user.id ?? '' });
+          setNeedsClaim(false);
+          setStatus('synced');
+          setError('');
+          return false;
+        }
         // Claiming is deliberately explicit. The first person to claim an
         // unclaimed code becomes its admin, so that must never happen as a
         // background side effect of a poll.
@@ -350,7 +394,7 @@ function useSharedRoster(
       setError(err instanceof Error ? err.message : 'Could not reach the shared roster.');
       return false;
     }
-  }, [applyMeta, setState]);
+  }, [applyMeta, rememberPendingJoin, setState]);
 
   const createSharedEvent = useCallback(async (): Promise<void> => {
     setStatus('syncing');
@@ -372,6 +416,57 @@ function useSharedRoster(
     }
   }, [applyMeta, markPending, rememberLeft]);
 
+  /**
+   * Takes this phone onto an event's roster, once the server has admitted the
+   * account. A phone that already holds another code, or the sample households,
+   * adopts the event's list instead of merging two events together.
+   */
+  const adoptEvent = useCallback(
+    async (
+      code: string,
+      role: Role,
+      claimed: boolean,
+      previous: string | null,
+    ): Promise<void> => {
+      const switching = previous !== null && previous !== code;
+      const sampleOnly = isSampleRoster(stateRef.current);
+      const replaced = switching || sampleOnly;
+      const remote = await pullEvent(code);
+      const remoteState = normalise(remote.state);
+      const remoteJson = JSON.stringify(remoteState);
+      const merged = replaced ? remoteState : mergeStates(stateRef.current, remote.state);
+      pushedRef.current = remoteJson;
+      stateRef.current = merged;
+      setState(merged);
+      pulledRef.current = true;
+      applyMeta({ code, revision: remote.revision, role });
+      rememberLeft(null);
+      setStatus('synced');
+      setLastSyncedAt(Date.now());
+      markPending(!replaced && JSON.stringify(merged) !== remoteJson);
+      setNeedsClaim(false);
+      setError('');
+      const notes: string[] = [];
+      if (claimed) {
+        notes.push(
+          role === 'admin'
+            ? `You claimed ${code}, so you are its admin.`
+            : `Joined ${code} as a user.`,
+        );
+      }
+      if (switching) {
+        notes.push(`This phone now follows ${code}. Nothing on ${previous} was changed.`);
+      }
+      if (sampleOnly) {
+        notes.push(
+          'The sample households on this device were not added to the shared roster — you are looking at the real list now.',
+        );
+      }
+      setNotice(notes.join(' '));
+    },
+    [applyMeta, markPending, rememberLeft, setState],
+  );
+
   const joinSharedEvent = useCallback(
     async (raw: string): Promise<void> => {
       const code = raw.trim().toUpperCase();
@@ -383,57 +478,29 @@ function useSharedRoster(
       setStatus('syncing');
       setError('');
       setNotice('');
-      // A phone that already holds a code belongs to that event, and the sample
-      // households belong to no event at all. Merging either into this roster
-      // would put another list's families and messages into this event, so the
-      // phone adopts the code's own list instead — no stop-syncing step first.
       // The code this phone is on, or the one it stopped sharing but still holds
       // the list from: either way that list belongs to another event.
       const previous = metaRef.current?.code ?? leftCode;
-      const switching = previous !== null && previous !== code;
-      const sampleOnly = isSampleRoster(stateRef.current);
-      const replaced = switching || sampleOnly;
       try {
-        // Joining is a server call: it is what gives this account access, and it
-        // reports the role the app should offer admin controls for.
         const joined = await joinEvent(code);
-        const remote = await pullEvent(code);
-        const remoteState = normalise(remote.state);
-        const remoteJson = JSON.stringify(remoteState);
-        const merged = replaced ? remoteState : mergeStates(stateRef.current, remote.state);
-        pushedRef.current = remoteJson;
-        stateRef.current = merged;
-        setState(merged);
-        pulledRef.current = true;
-        applyMeta({ code, revision: remote.revision, role: joined.role });
-        rememberLeft(null);
-        setStatus('synced');
-        setLastSyncedAt(Date.now());
-        markPending(!replaced && JSON.stringify(merged) !== remoteJson);
-        setNeedsClaim(false);
-        const notes: string[] = [];
-        if (joined.claimed) {
-          notes.push(
-            joined.role === 'admin'
-              ? `You claimed ${code}, so you are its admin.`
-              : `Joined ${code} as a user.`,
+        if (joined.status === 'pending') {
+          // Nothing on this phone changes yet: the roster stays behind the
+          // admin's approval, and this list (if any) keeps syncing as before.
+          rememberPendingJoin({ code, userId: loadSession()?.user.id ?? '' });
+          setStatus(metaRef.current ? 'synced' : 'local');
+          setNotice(
+            `Request sent to ${code}. An admin on it approves each new phone before the roster opens here; this screen switches over by itself once they do.`,
           );
+          return;
         }
-        if (switching) {
-          notes.push(`This phone now follows ${code}. Nothing on ${previous} was changed.`);
-        }
-        if (sampleOnly) {
-          notes.push(
-            'The sample households on this device were not added to the shared roster — you are looking at the real list now.',
-          );
-        }
-        setNotice(notes.join(' '));
+        rememberPendingJoin(null);
+        await adoptEvent(code, joined.role ?? 'member', joined.claimed, previous);
       } catch (err) {
         setStatus('error');
         setError(err instanceof Error ? err.message : 'Could not open that shared event.');
       }
     },
-    [applyMeta, leftCode, markPending, rememberLeft, setState],
+    [adoptEvent, leftCode, rememberPendingJoin],
   );
 
   const claimSharedEvent = useCallback(async (): Promise<void> => {
@@ -443,6 +510,19 @@ function useSharedRoster(
     setError('');
     try {
       const joined = await joinEvent(current.code);
+      if (joined.status === 'pending') {
+        rememberPendingJoin({ code: current.code, userId: loadSession()?.user.id ?? '' });
+        // The role belonged to whoever was signed in before; this account has
+        // not been approved yet.
+        applyMeta({ ...current, role: undefined });
+        setNeedsClaim(false);
+        setStatus('synced');
+        setNotice(
+          `Request sent to ${current.code}. An admin on it must approve this account before it can read the roster.`,
+        );
+        return;
+      }
+      rememberPendingJoin(null);
       applyMeta({ ...current, role: joined.role });
       setNeedsClaim(false);
       setNotice(
@@ -457,7 +537,53 @@ function useSharedRoster(
       setStatus('error');
       setError(err instanceof Error ? err.message : 'Could not claim that code.');
     }
-  }, [applyMeta, pullNow]);
+  }, [applyMeta, pullNow, rememberPendingJoin]);
+
+  /**
+   * Polled while a request waits, so an approved phone switches over without
+   * anyone having to press a button. It reads no roster until the answer is yes.
+   */
+  const checkPendingJoin = useCallback(async (): Promise<void> => {
+    const pending = pendingJoinRef.current;
+    if (!pending || !hasSession()) return;
+    try {
+      const answer = await joinStatus(pending.code);
+      if (pendingJoinRef.current?.code !== pending.code) return;
+      if (answer.status === 'active') {
+        rememberPendingJoin(null);
+        const previous = metaRef.current?.code ?? loadLeftCode();
+        await adoptEvent(pending.code, answer.role ?? 'member', false, previous);
+        setNotice(`An admin approved this account on ${pending.code}. You are on that roster now.`);
+      } else if (answer.status === 'none') {
+        rememberPendingJoin(null);
+        setError('');
+        setNotice(
+          `The request to join ${pending.code} is no longer waiting. Ask an admin on it to approve you.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not check the join request.');
+    }
+  }, [adoptEvent, rememberPendingJoin]);
+
+  const cancelPendingJoin = useCallback((): void => {
+    const pending = pendingJoinRef.current;
+    // When the phone was already following that code, stopping the wait also
+    // stops the poll that would otherwise find the request again.
+    if (pending && metaRef.current?.code === pending.code) {
+      rememberLeft(pending.code);
+      applyMeta(null);
+      pulledRef.current = false;
+      pushedRef.current = '';
+      setStatus('local');
+      markPending(false);
+      setNeedsClaim(false);
+    }
+    rememberPendingJoin(null);
+    setNotice(
+      'Stopped waiting on this phone. The admin can still approve the request; if they do, join the code again to switch over.',
+    );
+  }, [applyMeta, markPending, rememberLeft, rememberPendingJoin]);
 
   const leaveSharedEvent = useCallback((): void => {
     // The list stays on this phone, but it is still that event's roster, so a
@@ -480,13 +606,15 @@ function useSharedRoster(
   }, [pullNow, pushNow]);
 
   // Signing in, out or up changes who may read this code, so re-check at once.
+  // A pending request belongs to one account, so another account drops it.
   useEffect(() => {
     const onAuthChange = () => {
+      rememberPendingJoin(pendingJoinForThisAccount());
       void syncNow();
     };
     window.addEventListener('crusade-transport.auth-changed', onAuthChange);
     return () => window.removeEventListener('crusade-transport.auth-changed', onAuthChange);
-  }, [syncNow]);
+  }, [rememberPendingJoin, syncNow]);
 
   // Debounced push after any local edit.
   useEffect(() => {
@@ -563,6 +691,30 @@ function useSharedRoster(
     };
   }, [code, pullNow, pushNow]);
 
+  // A waiting phone checks its own request, so approval lands on its own while
+  // the screen is open. This call is not rate limited and reads no roster.
+  useEffect(() => {
+    if (!pendingJoin) return;
+    let cancelled = false;
+    const tick = () => {
+      if (cancelled || !hasSession()) return;
+      void checkPendingJoin();
+    };
+    tick();
+    const timer = window.setInterval(tick, 15_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onVisibility);
+    };
+  }, [pendingJoin, checkPendingJoin]);
+
   const sync = useMemo<SyncInfo>(
     () => ({
       code: meta?.code ?? null,
@@ -574,8 +726,9 @@ function useSharedRoster(
       role: meta?.role ?? null,
       needsClaim,
       leftCode,
+      pendingCode: pendingJoin?.code ?? null,
     }),
-    [meta, status, pending, lastSyncedAt, error, notice, needsClaim, leftCode],
+    [meta, status, pending, lastSyncedAt, error, notice, needsClaim, leftCode, pendingJoin],
   );
 
   // One stable object, so a sync status change does not hand every screen a new
@@ -586,10 +739,21 @@ function useSharedRoster(
       createSharedEvent,
       joinSharedEvent,
       claimSharedEvent,
+      checkPendingJoin,
+      cancelPendingJoin,
       leaveSharedEvent,
       syncNow,
     }),
-    [sync, createSharedEvent, joinSharedEvent, claimSharedEvent, leaveSharedEvent, syncNow],
+    [
+      sync,
+      createSharedEvent,
+      joinSharedEvent,
+      claimSharedEvent,
+      checkPendingJoin,
+      cancelPendingJoin,
+      leaveSharedEvent,
+      syncNow,
+    ],
   );
 }
 
@@ -799,6 +963,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       createSharedEvent: roster.createSharedEvent,
       joinSharedEvent: roster.joinSharedEvent,
       claimSharedEvent: roster.claimSharedEvent,
+      checkPendingJoin: roster.checkPendingJoin,
+      cancelPendingJoin: roster.cancelPendingJoin,
       leaveSharedEvent: roster.leaveSharedEvent,
       syncNow: roster.syncNow,
     };

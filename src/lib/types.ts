@@ -1,6 +1,9 @@
 /** What an account may do on an event: admins run it, members work the roster. */
 export type Role = 'admin' | 'member';
 
+/** A join waits as `pending` until an admin on the event approves it. */
+export type MemberStatus = 'active' | 'pending';
+
 export type Attendance = 'invited' | 'going' | 'maybe' | 'not_going' | 'arrived';
 export type HomeState = 'pending' | 'ready' | 'collected';
 

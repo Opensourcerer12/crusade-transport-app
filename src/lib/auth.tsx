@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { API_BASE, ApiError } from './api';
-import type { Role } from './types';
+import type { MemberStatus, Role } from './types';
 
 const KEY = 'crusade-transport.auth.v1';
 
@@ -86,7 +86,11 @@ async function call<T>(path: string, body?: unknown, method = 'POST'): Promise<T
   });
   const data = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
   if (!response.ok) {
-    throw new ApiError(data?.error ?? `That did not work (${response.status}).`, response.status);
+    throw new ApiError(
+      data?.error ?? `That did not work (${response.status}).`,
+      response.status,
+      (data as unknown as Record<string, unknown> | null) ?? null,
+    );
   }
   return data as T;
 }
@@ -134,6 +138,7 @@ export interface EventMember {
   name: string;
   email: string;
   role: Role;
+  status: MemberStatus;
   joinedAt: string;
 }
 
@@ -156,6 +161,13 @@ export async function setMemberRole(code: string, userId: string, role: Role): P
     `/api/event/${encodeURIComponent(code)}/members/${encodeURIComponent(userId)}`,
     { role },
     'PATCH',
+  );
+}
+
+export async function approveMember(code: string, userId: string): Promise<void> {
+  await call<{ ok: boolean }>(
+    `/api/event/${encodeURIComponent(code)}/members/${encodeURIComponent(userId)}/approve`,
+    {},
   );
 }
 

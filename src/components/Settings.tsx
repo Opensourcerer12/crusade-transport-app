@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  approveMember,
   changePassword,
   issueResetCode,
   listMembers,
@@ -40,6 +41,8 @@ export default function SettingsScreen() {
     createSharedEvent,
     joinSharedEvent,
     claimSharedEvent,
+    checkPendingJoin,
+    cancelPendingJoin,
     leaveSharedEvent,
     syncNow,
   } = useStore();
@@ -58,7 +61,7 @@ export default function SettingsScreen() {
     if (!sync.code) return;
     if (
       !confirm(
-        `Claim ${sync.code}?\n\nIf nobody has claimed this code yet, you become its admin and can manage access for everyone on it.`,
+        `Claim ${sync.code}?\n\nIf nobody has claimed this code yet, you become its admin and can manage access for everyone on it. If it already has an admin, they approve this account before the roster opens.`,
       )
     ) {
       return;
@@ -70,11 +73,11 @@ export default function SettingsScreen() {
     const target = joinCode.trim().toUpperCase();
     if (!from) {
       const local = state.families.length
-        ? `\n\nThe ${state.families.length} families on this phone are added to ${target}, and its roster is added here.`
+        ? `\n\nOnce approved, the ${state.families.length} families on this phone are added to ${target}, and its roster is added here.`
         : '';
       if (
         !confirm(
-          `Join ${target}?\n\nIf nobody has claimed this code yet, you become its admin.${local}`,
+          `Ask to join ${target}?\n\nIf nobody has claimed this code yet, you become its admin. Otherwise an admin on it approves this account before the roster opens here.${local}`,
         )
       ) {
         return;
@@ -85,7 +88,7 @@ export default function SettingsScreen() {
         : '';
       if (
         !confirm(
-          `Move this phone to ${target}?\n\nThe list here is replaced by ${target}'s roster. Nothing on ${from} changes, and any other devices on it stay on it.${unsent}`,
+          `Ask to join ${target}?\n\nAn admin on ${target} must approve this account first. Once they do, the list here is replaced by ${target}'s roster. Nothing on ${from} changes, and any other devices on it stay on it.${unsent}`,
         )
       ) {
         return;
@@ -164,6 +167,26 @@ export default function SettingsScreen() {
           </div>
         </div>
         <div className="card-body">
+          {sync.pendingCode ? (
+            <div className="banner warn" style={{ marginBottom: 12 }}>
+              <div>
+                <strong>Waiting for approval on {sync.pendingCode}.</strong>
+                <p className="hint" style={{ marginTop: 4 }}>
+                  The code is an invite. An admin on {sync.pendingCode} approves each new phone
+                  before its roster opens, so nothing from that event is shown here yet. This
+                  screen switches over by itself once the account is approved.
+                </p>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <button className="btn sm primary" onClick={() => void checkPendingJoin()}>
+                    Check again
+                  </button>
+                  <button className="btn sm ghost" onClick={cancelPendingJoin}>
+                    Stop waiting
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
           {sync.code ? (
             <div className="stack" style={{ gap: 10 }}>
               {sync.needsClaim ? (
@@ -188,8 +211,9 @@ export default function SettingsScreen() {
                 </button>
               </div>
               <p className="hint">
-                Type this code on your other devices to put them on the same list. Anyone holding
-                the code can read and change this roster.
+                Type this code on your other devices to ask to join. The code is an invite: an
+                admin approves each new phone in <strong>Who has access</strong> below before it
+                can read this roster.
               </p>
               <p className="hint">
                 <SyncLine sync={sync} now={now} />
@@ -611,28 +635,52 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
   const [busyId, setBusyId] = useState('');
   const [reset, setReset] = useState<{ name: string; code: string; minutes: number } | null>(null);
 
-  const load = async () => {
+  const load = async (quiet = false) => {
     try {
       setMembers(await listMembers(code));
       setError('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not read who has access.');
+      // A background check must not replace a useful message with a blip.
+      if (!quiet) setError(err instanceof Error ? err.message : 'Could not read who has access.');
     }
   };
 
   useEffect(() => {
     void load();
+    // New requests should appear without reopening Settings, so the list is
+    // refreshed quietly while this card is on screen.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void load(true);
+    }, 20_000);
+    return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code]);
 
   const revoke = async (member: EventMember) => {
-    if (!confirm(`Remove ${member.name} from this event? They lose access to the roster.`)) return;
+    const question =
+      member.status === 'pending'
+        ? `Decline ${member.name}'s request to join? They will not see this roster.`
+        : `Remove ${member.name} from this event? They lose access to the roster.`;
+    if (!confirm(question)) return;
     setBusyId(member.userId);
     try {
       await revokeMember(code, member.userId);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not remove that person.');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const approve = async (member: EventMember) => {
+    setBusyId(member.userId);
+    try {
+      await approveMember(code, member.userId);
+      await load(true);
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not approve that person.');
     } finally {
       setBusyId('');
     }
@@ -671,6 +719,9 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
     }
   };
 
+  const waiting = members.filter((member) => member.status === 'pending');
+  const active = members.filter((member) => member.status !== 'pending');
+
   return (
     <div className="card">
       <div className="card-head">
@@ -678,7 +729,7 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
           <h2>Who has access</h2>
           <p className="card-sub">
             Admins can change settings, clear the roster and appoint other admins. Users can work
-            the list.
+            the list. A new phone waits here until an admin approves it.
           </p>
         </div>
       </div>
@@ -701,8 +752,40 @@ function AccessCard({ code, currentUserId }: { code: string; currentUserId: stri
             </div>
           </div>
         ) : null}
+        {waiting.length ? (
+          <div className="stack" style={{ gap: 8, marginBottom: 12 }}>
+            <strong>Waiting for approval</strong>
+            <p className="hint">
+              These accounts typed the code. They see nothing from this event until an admin here
+              approves them.
+            </p>
+            {waiting.map((member) => (
+              <div className="access-row" key={member.userId}>
+                <div className="cell-person">
+                  <strong>{member.name}</strong>
+                  <span className="cell-sub">{member.email}</span>
+                </div>
+                <span className="pill muted">Waiting</span>
+                <button
+                  className="btn sm primary"
+                  disabled={busyId === member.userId}
+                  onClick={() => void approve(member)}
+                >
+                  Approve
+                </button>
+                <button
+                  className="btn sm danger"
+                  disabled={busyId === member.userId}
+                  onClick={() => void revoke(member)}
+                >
+                  Decline
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
         <div className="access-list">
-          {members.map((member) => (
+          {active.map((member) => (
             <div className="access-row" key={member.userId}>
               <div className="cell-person">
                 <strong>

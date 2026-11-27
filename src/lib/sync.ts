@@ -4,6 +4,13 @@ import type { AppState, Family, MeetingSpot, Role } from './types';
 
 const META_KEY = 'crusade-transport.sync.v1';
 const LEFT_KEY = 'crusade-transport.sync.left.v1';
+const PENDING_KEY = 'crusade-transport.sync.pending.v1';
+
+/** A code this account has asked to join, waiting for an admin to approve it. */
+export interface PendingJoin {
+  code: string;
+  userId: string;
+}
 
 export interface SyncMeta {
   code: string;
@@ -50,6 +57,27 @@ export function saveLeftCode(code: string | null): void {
     else localStorage.removeItem(LEFT_KEY);
   } catch {
     /* blocked storage: a later join may then merge the old list */
+  }
+}
+
+export function loadPendingJoin(): PendingJoin | null {
+  try {
+    const raw = localStorage.getItem(PENDING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingJoin>;
+    if (!parsed?.code || !parsed.userId || !/^[A-Z0-9]{6}$/.test(parsed.code)) return null;
+    return { code: parsed.code, userId: parsed.userId };
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingJoin(pending: PendingJoin | null): void {
+  try {
+    if (pending) localStorage.setItem(PENDING_KEY, JSON.stringify(pending));
+    else localStorage.removeItem(PENDING_KEY);
+  } catch {
+    /* blocked storage: the wait simply is not remembered after a reload */
   }
 }
 
@@ -171,6 +199,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(
       body?.error ?? `The shared roster could not be reached (${response.status}).`,
       response.status,
+      (body as unknown as Record<string, unknown> | null) ?? null,
     );
   }
   return body as T;
@@ -206,18 +235,41 @@ export async function pullEvent(
 }
 
 /**
- * Joining is what gives this account access: the server records the membership
- * (and makes the first member of an unclaimed code its admin).
+ * Joining is what asks for access. The server records the request, and either
+ * admits this account (the first claimer of an unclaimed code becomes its admin)
+ * or leaves it `pending` until an admin on that event approves it.
  */
-export async function joinEvent(code: string): Promise<{ role: Role; claimed: boolean }> {
-  const body = await request<{ role?: Role; claimed?: boolean; error?: string }>(
-    `/api/event/${encodeURIComponent(code)}/join`,
-    { method: 'POST' },
-  );
-  if (body?.role !== 'admin' && body?.role !== 'member') {
+export async function joinEvent(
+  code: string,
+): Promise<{ status: 'active' | 'pending'; role?: Role; claimed: boolean }> {
+  const body = await request<{
+    role?: Role;
+    status?: 'active' | 'pending';
+    claimed?: boolean;
+    error?: string;
+  }>(`/api/event/${encodeURIComponent(code)}/join`, { method: 'POST' });
+  if (body?.status !== 'active' && body?.status !== 'pending') {
     throw new Error(body?.error ?? 'Could not join that shared event.');
   }
-  return { role: body.role, claimed: body.claimed === true };
+  if (body.status === 'active' && body.role !== 'admin' && body.role !== 'member') {
+    throw new Error('The server did not say what this account may do on that event.');
+  }
+  return { status: body.status, role: body.role, claimed: body.claimed === true };
+}
+
+/** Whether a join request has been approved yet. Reads no roster. */
+export async function joinStatus(
+  code: string,
+): Promise<{ status: 'none' | 'active' | 'pending'; role?: Role }> {
+  const body = await request<{ status?: 'none' | 'active' | 'pending'; role?: Role; error?: string }>(
+    `/api/event/${encodeURIComponent(code)}/join`,
+    { method: 'GET' },
+  );
+  const status = body?.status;
+  if (status !== 'none' && status !== 'active' && status !== 'pending') {
+    throw new Error(body?.error ?? 'Could not check that join request.');
+  }
+  return { status, role: body.role };
 }
 
 export type PushResult =
@@ -253,6 +305,7 @@ export async function pushState(
     throw new ApiError(
       body?.error ?? `Could not save to the shared roster (${response.status}).`,
       response.status,
+      (body as unknown as Record<string, unknown> | null) ?? null,
     );
   }
   return { ok: true, revision: body.revision };
