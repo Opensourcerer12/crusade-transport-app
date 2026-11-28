@@ -38,11 +38,10 @@ export default function Messages() {
       <div className="banner">
         <Icon name="chat" width={17} height={17} style={{ flex: 'none', marginTop: 1 }} />
         <div>
-          <strong>How this works:</strong> when someone messages the transport line, paste their
-          message here against the right household. The app reads it and updates their status — no
-          retyping, no chasing the attendance sheet. Automatic receiving straight from WhatsApp needs
-          a WhatsApp Business (Cloud API) number connected to the app; until then this screen is the
-          inbox.
+          <strong>How this works:</strong> when someone messages the transport line, the app reads
+          it and updates their status — no retyping, no chasing the attendance sheet. If the
+          WhatsApp line is connected, those messages appear here by themselves. If it is not, paste
+          what they sent against the right household and it is read the same way.
         </div>
       </div>
 

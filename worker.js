@@ -211,6 +211,16 @@ async function ensureSchema(db) {
        )`,
     )
     .run();
+  // WhatsApp retries a delivery it did not hear a 2xx for, so each gateway
+  // message id is claimed once here and the second copy is ignored.
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS whatsapp_seen (
+         id TEXT PRIMARY KEY,
+         at TEXT NOT NULL
+       )`,
+    )
+    .run();
 }
 
 async function issueSession(db, userId) {
@@ -896,6 +906,347 @@ async function removeMember(db, code, userId, actorId, actorRole) {
   return json({ ok: true });
 }
 
+/* ---------- WhatsApp bridge (OpenWA) ---------- */
+
+/**
+ * OpenWA (rmyndharis/OpenWA) is a self-hosted WhatsApp gateway: a small Node
+ * server that links a phone by QR code and POSTs every inbound message to a
+ * webhook. It cannot run inside this Worker, so an operator runs one instance
+ * somewhere and this roster talks to it over HTTPS.
+ *
+ * Only inbound text is handled. A message from a number already saved on the
+ * roster is logged in the inbox and applied to that household exactly as if it
+ * had been typed in on the phone — that is the job that used to need someone
+ * copying every WhatsApp forward into the app.
+ *
+ * Configuration lives in the deployment's environment (Sites → Secrets):
+ *   OPENWA_BASE_URL        https://wa.example.com   (no trailing slash)
+ *   OPENWA_API_KEY         a session-scoped key from OpenWA's dashboard
+ *   OPENWA_SESSION_ID      the session that owns the WhatsApp number
+ *   OPENWA_WEBHOOK_SECRET  the secret registered on that webhook
+ *   WHATSAPP_EVENT_CODE    the 6-character code this number speaks for
+ */
+const WA_MAX_TEXT = 1000;
+/** Messages are kept in the shared roster, so the inbox is capped. */
+const WA_KEEP_MESSAGES = 200;
+const WA_SEEN_DAYS = 30;
+
+function whatsappConfig(env) {
+  const value = (name) => String(env?.[name] ?? '').trim();
+  const base = value('OPENWA_BASE_URL').replace(/\/+$/, '');
+  const key = value('OPENWA_API_KEY');
+  const session = value('OPENWA_SESSION_ID');
+  return {
+    base,
+    key,
+    session,
+    secret: value('OPENWA_WEBHOOK_SECRET'),
+    code: value('WHATSAPP_EVENT_CODE').toUpperCase(),
+    configured: Boolean(base && key && session),
+  };
+}
+
+async function hmacHex(secret, body) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(body)));
+}
+
+/**
+ * These are the same rules the app applies when a message is pasted in by hand
+ * (see src/lib/whatsapp.ts). They are repeated here because the Worker is plain
+ * JavaScript and cannot import the app's TypeScript; change both together.
+ */
+const WA_DECLINED =
+  /\b(not coming|not attending|can'?t come|cannot come|can'?t make|cannot make|won'?t make|won'?t be there|won'?t be able|no longer coming|unable to attend|cancel(?:ling|led)?|not available|staying home)\b/i;
+const WA_ARRIVED =
+  /\b(arrived|i'?m here|im here|we'?re here|we are here|am here|just reached|reached|just got (?:here|in)|at the (?:venue|square|crusade|church|ground)|present|i don land|we don land|we don reach)\b/i;
+const WA_READY =
+  /\b(ready|waiting|finished|we'?re done|we are done|i'?m done|heading (?:home|back)|want to go home|going home|pick (?:me|us) up|pickup|pick up|come (?:and )?(?:get|pick)|outside now|at the gate)\b/i;
+const WA_GOING =
+  /\b(coming|i'?ll be there|will attend|am attending|on my way|i dey come|yes,? (?:i'?ll|i will)|we will be there)\b/i;
+
+function waIntent(text) {
+  const value = text.trim();
+  if (!value) return 'unknown';
+  if (WA_DECLINED.test(value)) return 'declined';
+  if (WA_ARRIVED.test(value)) return 'arrived';
+  if (WA_READY.test(value)) return 'ready';
+  if (WA_GOING.test(value)) return 'going';
+  return 'unknown';
+}
+
+const waDigits = (value) =>
+  String(value ?? '')
+    .replace(/[^0-9]/g, '')
+    .replace(/^0+/, '');
+
+const waSeq = (record) =>
+  Number.isFinite(record?.seq) && record.seq > 0 ? Math.floor(record.seq) : 0;
+
+/** Bumps a record so this edit outranks every copy already on a phone. */
+const waBump = (record) => ({
+  ...record,
+  seq: waSeq(record) + 1,
+  updatedAt: Date.now(),
+});
+
+/**
+ * Reads one delivery from either OpenWA envelope: v0.30 posts the message under
+ * `data`, older open-wa builds put it under `payload.message`.
+ */
+function waInbound(payload) {
+  if (String(payload?.event ?? '') !== 'message.received') return { reason: 'event' };
+  const data = payload?.data ?? payload?.payload ?? {};
+  const message = data?.message ?? data?.msg ?? data;
+  if (!message || typeof message !== 'object') return { reason: 'empty' };
+  if (message.fromMe === true) return { reason: 'self' };
+  const chat = String(message.chatId ?? message.from ?? '');
+  if (/@g\.us$/i.test(chat) || message.isGroup === true || message.isGroupMsg === true) {
+    return { reason: 'group' };
+  }
+  const sender = String(message.senderPhone ?? message.from ?? message.author ?? '');
+  const digits = waDigits(sender.split('@')[0]);
+  const text = String(message.body ?? message.caption ?? '').trim();
+  if (digits.length < 7 || !text) return { reason: 'empty' };
+  return { id: String(message.id ?? ''), digits, text: text.slice(0, WA_MAX_TEXT) };
+}
+
+/**
+ * Which household wrote in. Numbers are compared on their tails, because one
+ * phone saves `0803…` and WhatsApp delivers `234803…`.
+ */
+function waMatch(families, digits) {
+  const same = (value) => {
+    const clean = waDigits(value);
+    if (clean.length < 7) return false;
+    return clean.endsWith(digits) || digits.endsWith(clean);
+  };
+  for (const family of listOf(families)) {
+    if (!family || family.removed === true) continue;
+    for (const member of listOf(family.members)) {
+      if (!member || member.gone === true) continue;
+      if (same(member.phone)) {
+        return { family, memberId: member.id, label: `${member.name || 'Unnamed'} (${family.name})` };
+      }
+    }
+    if (same(family.phone)) return { family, label: family.name || 'Household' };
+  }
+  return undefined;
+}
+
+/** The same status change the app makes when a message is logged by hand. */
+function waApplyIntent(family, memberId, intent) {
+  const members = listOf(family.members);
+  if (intent === 'unknown') {
+    return { members, note: 'Saved only — the message was unclear' };
+  }
+  const targets = memberId ? members.filter((each) => each.id === memberId) : members;
+  const next = members.map((member) => {
+    if (!targets.some((each) => each.id === member.id)) return member;
+    switch (intent) {
+      case 'arrived':
+        return member.attendance === 'arrived'
+          ? member
+          : waBump({ ...member, attendance: 'arrived' });
+      case 'ready':
+        return member.attendance === 'arrived' && member.homeState === 'ready'
+          ? member
+          : waBump({ ...member, attendance: 'arrived', homeState: 'ready' });
+      case 'going':
+        return member.attendance === 'arrived'
+          ? member
+          : waBump({ ...member, attendance: 'going' });
+      case 'declined':
+        return member.attendance === 'not_going'
+          ? member
+          : waBump({ ...member, attendance: 'not_going' });
+      default:
+        return member;
+    }
+  });
+  const names = targets.map((each) => each.name || 'Unnamed').join(', ');
+  const note =
+    intent === 'arrived'
+      ? `${names} marked as arrived`
+      : intent === 'ready'
+        ? `${names} marked ready to go home`
+        : intent === 'going'
+          ? `${names} marked as still coming`
+          : `${names} marked as not coming`;
+  return { members: next, note };
+}
+
+/**
+ * One inbound WhatsApp message, from OpenWA's server rather than an account, so
+ * it authenticates with the webhook's HMAC signature instead of a session.
+ */
+async function whatsappInbound(request, env) {
+  const config = whatsappConfig(env);
+  if (!config.secret) {
+    return json({ error: 'The WhatsApp bridge has no webhook secret configured.' }, 503);
+  }
+
+  const raw = await request.text();
+  if (raw.length > 256_000) return json({ error: 'That delivery is too large.' }, 413);
+
+  const header = request.headers.get('X-OpenWA-Signature') ?? '';
+  const signed = header.replace(/^sha256=/i, '').trim().toLowerCase();
+  const queryKey = new URL(request.url).searchParams.get('key') ?? '';
+  const signatureOk = signed.length > 0 && sameSecret(await hmacHex(config.secret, raw), signed);
+  if (!signatureOk && !(queryKey && sameSecret(queryKey, config.secret))) {
+    return json({ error: 'Signature check failed.' }, 401);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return json({ error: 'Send JSON.' }, 400);
+  }
+
+  const message = waInbound(payload);
+  // Anything that is not a person's text is accepted and dropped, so OpenWA does
+  // not queue retries for receipts, groups and the line's own messages.
+  if (!message.digits) return json({ accepted: true, applied: false, reason: message.reason ?? 'ignored' });
+  if (!config.code) return json({ accepted: true, applied: false, reason: 'no-event-configured' });
+
+  const db = env.DB;
+  const now = new Date().toISOString();
+  // A gateway retries a delivery it did not hear a 2xx for. The claim makes the
+  // second copy a no-op instead of a second row in everyone's inbox.
+  const claimId = `wa:${message.id || `${message.digits}:${await sha256(`${now}:${message.text}`)}`}`;
+  const claim = await db
+    .prepare('INSERT OR IGNORE INTO whatsapp_seen (id, at) VALUES (?, ?)')
+    .bind(claimId, now)
+    .run();
+  if (!claim?.meta?.changes) return json({ accepted: true, applied: false, reason: 'duplicate' });
+
+  const drop = () => db.prepare('DELETE FROM whatsapp_seen WHERE id = ?').bind(claimId).run();
+
+  // The roster is written without a base revision, so a phone saving at the same
+  // moment could be overwritten. Read, merge into that copy and write back only
+  // if nobody else moved the revision in between.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const row = await db
+      .prepare('SELECT revision, state FROM events WHERE code = ?')
+      .bind(config.code)
+      .first();
+    if (!row) {
+      await drop();
+      return json({ accepted: true, applied: false, reason: 'no-roster' });
+    }
+
+    let state;
+    try {
+      state = JSON.parse(row.state);
+    } catch {
+      await drop();
+      return json({ error: 'The stored roster could not be read.' }, 500);
+    }
+
+    const found = waMatch(state?.families, message.digits);
+    if (!found) {
+      await drop();
+      return json({ accepted: true, applied: false, reason: 'unmatched' });
+    }
+
+    const intent = waIntent(message.text);
+    const { members, note } = waApplyIntent(found.family, found.memberId, intent);
+    let highest = waSeq(found.family);
+    for (const member of members) highest = Math.max(highest, waSeq(member));
+    const updatedFamily = { ...found.family, members, seq: highest + 1, updatedAt: Date.now() };
+
+    const inbox = {
+      id: `wa_${message.id || crypto.randomUUID()}`,
+      at: now,
+      from: `+${message.digits}`,
+      text: message.text,
+      intent,
+      familyId: found.family.id,
+      memberId: found.memberId,
+      note: `WhatsApp: ${note}`,
+      // Kept so the person reading it can undo the status change.
+      before: found.family.members ?? [],
+    };
+
+    const next = {
+      ...state,
+      families: listOf(state.families).map((family) =>
+        family?.id === found.family.id ? updatedFamily : family,
+      ),
+      messages: [inbox, ...listOf(state.messages)].slice(0, WA_KEEP_MESSAGES),
+    };
+
+    const payloadText = JSON.stringify(next);
+    if (payloadText.length > MAX_STATE_BYTES) {
+      await drop();
+      return json({ accepted: true, applied: false, reason: 'roster-full' });
+    }
+
+    const written = await db
+      .prepare(
+        'UPDATE events SET revision = revision + 1, state = ?, updated_at = ? WHERE code = ? AND revision = ?',
+      )
+      .bind(payloadText, now, config.code, row.revision)
+      .run();
+    if (written?.meta?.changes) {
+      await db
+        .prepare('DELETE FROM whatsapp_seen WHERE at < ?')
+        .bind(new Date(Date.now() - WA_SEEN_DAYS * 86_400_000).toISOString())
+        .run();
+      return json({
+        accepted: true,
+        applied: true,
+        family: found.label,
+        intent,
+        revision: row.revision + 1,
+      });
+    }
+  }
+
+  // Someone kept saving while this was being applied; OpenWA will not retry a
+  // 200, so the claim is released and the failure is reported instead.
+  await drop();
+  return json({ error: 'The roster changed while the message was being applied.' }, 409);
+}
+
+/** Whether the gateway is set up, and whether it answers right now. */
+async function whatsappStatus(env) {
+  const config = whatsappConfig(env);
+  const status = {
+    configured: config.configured,
+    hasSecret: Boolean(config.secret),
+    event: config.code || null,
+    session: config.session || null,
+    webhook: '/api/whatsapp/webhook',
+    reachable: false,
+  };
+  if (!config.configured) return json(status);
+
+  // The gateway is on someone else's machine and may be asleep, so this probe
+  // is best effort and never fails the request.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const response = await fetch(`${config.base}/health`, {
+      headers: { 'x-api-key': config.key },
+      signal: controller.signal,
+    });
+    status.reachable = response.ok;
+  } catch {
+    status.reachable = false;
+  } finally {
+    clearTimeout(timer);
+  }
+  return json(status);
+}
+
 /* ---------- routing ---------- */
 
 async function handle(request, url, env, user) {
@@ -915,8 +1266,17 @@ async function handle(request, url, env, user) {
     return changePassword(request, db, user);
   }
 
+  // OpenWA's server posts here, so this route proves itself with the webhook's
+  // signature instead of an account.
+  if (path === '/api/whatsapp/webhook') {
+    if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    return whatsappInbound(request, env);
+  }
+
   // Everything below needs a signed-in account.
   if (!user) return json({ error: 'Sign in to use the shared roster.' }, 401);
+
+  if (path === '/api/whatsapp/status' && method === 'GET') return whatsappStatus(env);
 
   if (path === '/api/event') {
     if (method === 'POST') return createEvent(request, db, user);

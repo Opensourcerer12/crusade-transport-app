@@ -10,12 +10,103 @@ import {
   type EventMember,
 } from '../lib/auth';
 import { inviteLink, inviteText, loadInvite, shareInvite } from '../lib/invite';
+import { bridgeStatus, webhookUrl, type BridgeStatus } from '../lib/whatsappBridge';
 import { useNow, useStore } from '../lib/store';
 import { loadThemeChoice, saveThemeChoice, type ThemeChoice } from '../lib/theme';
 import { CopyButton, LocateButton, timeAgo } from './ui';
 import { Icon } from './Icons';
 import type { AppState } from '../lib/types';
 import type { SyncInfo } from '../lib/store';
+
+/**
+ * The WhatsApp line is optional and lives on the server, so this card only
+ * reports whether it is wired up and shows the address to paste into OpenWA.
+ * Incoming messages are logged in the inbox without anyone touching this screen.
+ */
+function WhatsAppCard({ code }: { code: string }) {
+  const [status, setStatus] = useState<BridgeStatus | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    bridgeStatus()
+      .then((next) => {
+        if (live) setStatus(next);
+      })
+      .catch((err) => {
+        if (live) setError(err instanceof Error ? err.message : 'Could not read the bridge.');
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h2>WhatsApp line</h2>
+          <p className="card-sub">
+            When someone on this roster messages the transport line, the app logs it and updates
+            their status by itself — no copying messages across.
+          </p>
+        </div>
+      </div>
+      <div className="card-body">
+        {error ? <div className="banner warn">{error}</div> : null}
+        {!status && !error ? <p className="hint">Checking the line…</p> : null}
+        {status && !status.configured ? (
+          <div className="banner warn">
+            <div>
+              <strong>Not connected yet.</strong>
+              <p className="hint" style={{ marginTop: 4 }}>
+                The line needs a self-hosted OpenWA gateway. Set these on the deployment (Sites →
+                Secrets): <code>OPENWA_BASE_URL</code>, <code>OPENWA_API_KEY</code>,{' '}
+                <code>OPENWA_SESSION_ID</code>, <code>OPENWA_WEBHOOK_SECRET</code> and{' '}
+                <code>WHATSAPP_EVENT_CODE</code>. Until then people can still call, and messages can
+                be pasted in on the Messages screen.
+              </p>
+            </div>
+          </div>
+        ) : null}
+        {status && status.configured ? (
+          <div className="stack" style={{ gap: 10 }}>
+            <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+              <span className={`pill ${status.reachable ? 'going' : 'muted'}`}>
+                {status.reachable ? 'Gateway answering' : 'Gateway not answering'}
+              </span>
+              {status.session ? <span className="hint">Session {status.session}</span> : null}
+            </div>
+            {status.event && status.event !== code ? (
+              <div className="banner warn">
+                The line is set to code {status.event}, not {code}, so its messages will not appear
+                here. Change <code>WHATSAPP_EVENT_CODE</code> to {code} to fix that.
+              </div>
+            ) : null}
+            {!status.hasSecret ? (
+              <div className="banner warn">
+                <code>OPENWA_WEBHOOK_SECRET</code> is missing, so deliveries from the gateway will be
+                refused.
+              </div>
+            ) : null}
+            <div className="row" style={{ gap: 6 }}>
+              <CopyButton text={webhookUrl()} label="Copy webhook address" />
+            </div>
+            <p className="hint">
+              In OpenWA, add a webhook for the session with this address, the event{' '}
+              <code>message.received</code>, and the same secret as{' '}
+              <code>OPENWA_WEBHOOK_SECRET</code>:
+              {' '}
+              <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', wordBreak: 'break-all' }}>
+                {webhookUrl()}
+              </span>
+            </p>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 function SyncLine({ sync, now }: { sync: SyncInfo; now: number }) {
   if (sync.status === 'syncing') return <>Syncing…</>;
@@ -407,6 +498,8 @@ export default function SettingsScreen() {
       {sync.code && sync.role === 'admin' ? (
         <AccessCard code={sync.code} currentUserId={user?.id ?? ''} />
       ) : null}
+
+      {sync.code && sync.role === 'admin' ? <WhatsAppCard code={sync.code} /> : null}
 
       <fieldset className="fieldset" disabled={!canManage}>
       <div className="card">

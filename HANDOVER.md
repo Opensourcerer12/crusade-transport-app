@@ -506,3 +506,88 @@ still be true while every previous fix is real.
 - Email self-service password reset needs a verified sending domain; not built.
 - No undo for deleted households/spots beyond restoring a backup.
 - No minimum-client-version prompt, so 1.6 phones still join with the old shape.
+
+---
+
+## 11. The WhatsApp bridge (OpenWA)
+
+Inbound only. `POST /api/whatsapp/webhook` takes a delivery from a self-hosted
+[OpenWA](https://github.com/rmyndharis/OpenWA) gateway, matches the sender's
+number against the configured event's roster, and writes the message into
+`state.messages` while applying the same status change `logMessage` makes in the
+app. The inbox row keeps `before`, so **Undo changes** works on it.
+
+OpenWA cannot be hosted on Sites: it is a NestJS server with a persistent
+WhatsApp session (Docker, a QR scan, ~30–500 MB RAM per session) and Workers
+cannot run that. Everything below assumes the operator runs one container
+somewhere reachable over HTTPS — a VPS, or a laptop on a phone hotspot — and
+that the venue still has internet at the time messages are expected.
+
+### Configuration (Sites → Secrets)
+
+| Name | Value |
+|---|---|
+| `OPENWA_BASE_URL` | `https://wa.example.com`, no trailing slash |
+| `OPENWA_API_KEY` | a session-scoped operator key from OpenWA's dashboard |
+| `OPENWA_SESSION_ID` | the session that owns the WhatsApp number |
+| `OPENWA_WEBHOOK_SECRET` | any long random string, registered on the webhook |
+| `WHATSAPP_EVENT_CODE` | the 6-character code this number speaks for, e.g. `XXXXXX` |
+
+Until `OPENWA_WEBHOOK_SECRET` is set the route answers 503 and nothing can be
+posted to it. `/api/whatsapp/status` (signed in) reports `configured`,
+`hasSecret`, `event`, `session` and a live `reachable` probe of `/health`; the
+**WhatsApp line** card in Settings shows it to admins along with the webhook
+address to copy into OpenWA.
+
+### Registering the webhook
+
+In OpenWA's dashboard, on that session: URL = `https://…/api/whatsapp/webhook`,
+events = `message.received`, secret = `OPENWA_WEBHOOK_SECRET`. Deliveries carry
+`X-OpenWA-Signature: sha256=<hex HMAC of the raw body>`; a `?key=<secret>` query
+is accepted too, so a manual `curl` can prove the route without computing an
+HMAC.
+
+### Behaviour worth knowing
+
+- Both envelopes are read: v0.30's `{event, data:{from, body, …}}` and older
+  open-wa's `{event, payload:{message:{…}}}`.
+- Dropped and answered `200 {applied:false, reason}`: receipts and other events
+  (`event`), `fromMe` (`self`), group chats (`group`), no text (`empty`).
+  Unmatched numbers answer `unmatched` and are not stored anywhere.
+- Each gateway message id is claimed in `whatsapp_seen`, so a retried delivery is
+  a no-op; rows older than 30 days are pruned on the next successful write.
+- The write is optimistic: read `revision`, merge into that copy, `UPDATE … WHERE
+  revision = ?`, three attempts. A phone saving at the same moment cannot be
+  overwritten, and a 409 is returned rather than a silent loss.
+- The intent regexes are duplicated from `src/lib/whatsapp.ts` into `worker.js`
+  (the Worker cannot import TypeScript). **Change both together.**
+- The inbox is capped at 200 messages, so the shared document cannot grow past
+  `MAX_STATE_BYTES` from WhatsApp traffic alone.
+
+### Testing it without a phone
+
+```bash
+node handover/whatsapp-probe.mjs
+```
+
+This loads the real `worker.js` against real SQLite (a D1-shaped wrapper over
+`node:sqlite`) and replays both envelope shapes, a duplicate delivery, an
+unmatched number, a group, the line's own message, a receipt, a bad signature
+and an unconfigured deployment. 30 assertions; it is the regression test for
+this route.
+
+### Not built / not verified
+
+- **Outbound**: the app cannot send WhatsApp messages through the gateway yet.
+  OpenWA's `POST /api/sessions/{id}/messages/send-text` with `X-API-Key` is all
+  that is needed; there is no UI for it.
+- **No real gateway was ever connected.** The route has only been exercised by
+  the probe above, not by OpenWA itself — the exact header name and the
+  `data`/`payload` shape come from its documentation.
+- **Ban risk is real.** OpenWA is an unofficial client (whatsapp-web.js or
+  Baileys), not Meta's Cloud API. Use a spare number, keep the rate limiter on,
+  and never link the owner's main line. For anything regulated, use the official
+  API instead.
+- OpenWA must stay running and logged in; if the phone unlinks the session, the
+  bridge silently stops delivering and only `/api/whatsapp/status` (or OpenWA's
+  own dashboard) shows it.
