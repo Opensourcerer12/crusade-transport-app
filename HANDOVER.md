@@ -559,8 +559,10 @@ HMAC.
 - The write is optimistic: read `revision`, merge into that copy, `UPDATE … WHERE
   revision = ?`, three attempts. A phone saving at the same moment cannot be
   overwritten, and a 409 is returned rather than a silent loss.
-- The intent regexes are duplicated from `src/lib/whatsapp.ts` into `worker.js`
-  (the Worker cannot import TypeScript). **Change both together.**
+- The intent and phone-number rules live in `whatsapp-rules.js`, imported by both
+  `src/lib/whatsapp.ts` and `worker.js`, so a pasted message and a delivered one
+  are read the same way. It is plain JavaScript because the Worker cannot import
+  TypeScript; the Worker upload lists it as a second module.
 - The inbox is capped at 200 messages, so the shared document cannot grow past
   `MAX_STATE_BYTES` from WhatsApp traffic alone.
 
