@@ -666,7 +666,12 @@ function useSharedRoster(
   // Debounced push after any local edit.
   useEffect(() => {
     stateRef.current = state;
-    if (!metaRef.current || !pulledRef.current) return;
+    // Having a code is enough to try sending. Requiring a successful pull first
+    // is what silently dropped an edit when that first read failed: the list
+    // looked saved on the phone and never left it. A stale base revision is
+    // refused by the server with a 409 carrying its copy, which pushNow merges,
+    // so an early push cannot overwrite a newer roster.
+    if (!metaRef.current) return;
 
     const serialized = JSON.stringify(normalise(state));
     if (serialized === pushedRef.current) {

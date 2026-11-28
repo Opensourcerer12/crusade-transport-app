@@ -1,8 +1,8 @@
 {
   "base": "https://crusade-transport-75kg9y.freebuff.site",
-  "event": "5YJVDZ",
-  "run": "MX04H4V9",
-  "at": "2026-11-28T08:02:32.727Z",
+  "event": "NRC662",
+  "run": "MX0KMINB",
+  "at": "2026-11-28T15:34:37.714Z",
   "failed": 0,
   "results": [
     {
@@ -13,7 +13,7 @@
     {
       "name": "A creates an event and is admin",
       "ok": true,
-      "detail": "5YJVDZ rev 1"
+      "detail": "NRC662 rev 1"
     },
     {
       "name": "account B created",
@@ -23,7 +23,7 @@
     {
       "name": "B joins as pending",
       "ok": true,
-      "detail": "{\"code\":\"5YJVDZ\",\"status\":\"pending\",\"claimed\":false}"
+      "detail": "{\"code\":\"NRC662\",\"status\":\"pending\",\"claimed\":false}"
     },
     {
       "name": "pending B cannot read the roster",
@@ -33,7 +33,7 @@
     {
       "name": "admin sees B waiting",
       "ok": true,
-      "detail": "handover-b-mx04h4v9@crusade.test"
+      "detail": "handover-b-mx0kminb@crusade.test"
     },
     {
       "name": "admin approves B",

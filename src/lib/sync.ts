@@ -98,12 +98,46 @@ export function saveSyncMeta(meta: SyncMeta | null): void {
   }
 }
 
+const REQUEST_TIMEOUT_MS = 12000;
+
+/**
+ * A request that never answers used to wait forever, which also left the "a push
+ * is already running" flag set, so every later edit on that phone was dropped
+ * until the app was reopened. A timeout turns a dead connection into an ordinary
+ * error the next automatic retry recovers from. Older WebViews have no
+ * AbortController, so they simply keep the old behaviour.
+ */
+function withTimeout(init: RequestInit): { init: RequestInit; done: () => void } {
+  if (typeof AbortController !== 'function') return { init, done: () => undefined };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  return { init: { ...init, signal: controller.signal }, done: () => clearTimeout(timer) };
+}
+
+function unreachable(err: unknown): ApiError {
+  const aborted = err instanceof Error && err.name === 'AbortError';
+  return new ApiError(
+    aborted
+      ? 'The shared roster did not answer in time. It will try again.'
+      : 'The shared roster could not be reached. It will try again.',
+    0,
+  );
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const timed = withTimeout({
     ...init,
     headers: { 'content-type': 'application/json', ...authHeaders(), ...(init?.headers ?? {}) },
     cache: 'no-store',
   });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, timed.init);
+  } catch (err) {
+    throw unreachable(err);
+  } finally {
+    timed.done();
+  }
 
   const body = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
 
@@ -196,12 +230,20 @@ export async function pushState(
   baseRevision: number,
   state: AppState,
 ): Promise<PushResult> {
-  const response = await fetch(`${API_BASE}/api/event/${encodeURIComponent(code)}`, {
+  const timed = withTimeout({
     method: 'PUT',
     headers: { 'content-type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ baseRevision, state: normalise(state) }),
     cache: 'no-store',
   });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/event/${encodeURIComponent(code)}`, timed.init);
+  } catch (err) {
+    throw unreachable(err);
+  } finally {
+    timed.done();
+  }
 
   if (response.status === 401) expireSession();
   const body = (await response.json().catch(() => null)) as
