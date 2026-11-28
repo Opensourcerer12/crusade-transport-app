@@ -9,6 +9,7 @@ import {
   useAuth,
   type EventMember,
 } from '../lib/auth';
+import { inviteLink, inviteText, loadInvite, shareInvite } from '../lib/invite';
 import { useNow, useStore } from '../lib/store';
 import { loadThemeChoice, saveThemeChoice, type ThemeChoice } from '../lib/theme';
 import { CopyButton, LocateButton, timeAgo } from './ui';
@@ -99,7 +100,29 @@ export default function SettingsScreen() {
   const from = sync.code ?? sync.leftCode;
   const fileRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState('');
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(() => loadInvite() ?? '');
+  const [inviteNote, setInviteNote] = useState('');
+  const [sharing, setSharing] = useState(false);
+
+  const share = async () => {
+    if (!sync.code || sharing) return;
+    setSharing(true);
+    setInviteNote('');
+    try {
+      const outcome = await shareInvite(sync.code, state.settings.eventName);
+      setInviteNote(
+        outcome === 'shared'
+          ? 'Invite sent.'
+          : outcome === 'copied'
+            ? 'Invite copied — paste it into WhatsApp or a text message.'
+            : outcome === 'cancelled'
+              ? ''
+              : 'This device would not share the invite. Copy the code instead.',
+      );
+    } finally {
+      setSharing(false);
+    }
+  };
 
   const claim = () => {
     if (!sync.code) return;
@@ -256,8 +279,29 @@ export default function SettingsScreen() {
                   Sync now
                 </button>
               </div>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <button className="btn sm primary" onClick={() => void share()} disabled={sharing}>
+                  {sharing ? 'Working…' : 'Share invite'}
+                </button>
+                <CopyButton
+                  text={inviteText(sync.code, state.settings.eventName)}
+                  label="Copy invite"
+                />
+              </div>
+              {inviteNote ? <p className="hint">{inviteNote}</p> : null}
               <p className="hint">
-                Type this code on your other devices to ask to join. The code is an invite: an
+                The invite is a link that opens this app with the code already filled in:{' '}
+                <span
+                  style={{
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  {inviteLink(sync.code)}
+                </span>
+              </p>
+              <p className="hint">
+                Anyone without the link can still type the code on their own device. Either way an
                 admin approves each new phone in <strong>Who has access</strong> below before it
                 can read this roster.
               </p>

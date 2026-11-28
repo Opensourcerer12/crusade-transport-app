@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useAuth } from '../lib/auth';
+import { loadInvite } from '../lib/invite';
 import { Icon } from './Icons';
 
 type Mode = 'in' | 'up' | 'reset';
@@ -11,6 +12,9 @@ export default function SignIn() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [resetCode, setResetCode] = useState('');
+  // A shared invite link opens this screen; say what it is for, because the
+  // roster only appears after signing in.
+  const [invite] = useState(() => loadInvite());
 
   const submit = () => {
     if (busy) return;
@@ -50,6 +54,18 @@ export default function SignIn() {
           <h1>{heading}</h1>
           <p className="hint">{intro}</p>
         </div>
+
+        {invite ? (
+          <div className="banner ok">
+            <div>
+              <strong>You were invited to {invite}.</strong>
+              <p className="hint" style={{ marginTop: 4 }}>
+                Sign in, or create an account here, and the app asks to join it. An admin on{' '}
+                {invite} approves you before its roster opens.
+              </p>
+            </div>
+          </div>
+        ) : null}
 
         <form
           className="auth-form"

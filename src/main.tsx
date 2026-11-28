@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { AuthProvider } from './lib/auth';
+import { captureInvite } from './lib/invite';
 import { NowProvider, StoreProvider } from './lib/store';
 import { applyTheme, loadThemeChoice, watchSystemTheme } from './lib/theme';
 import './styles.css';
@@ -10,6 +11,10 @@ import './styles.css';
 // was cleared and follows the device while "Match device" is chosen.
 applyTheme(loadThemeChoice());
 watchSystemTheme();
+
+// An invite link carries the code in the address; remember it before the first
+// render so the sign-in screen and the roster both know about it.
+captureInvite();
 
 // Flex `gap` only works from Chromium 84; EMUI 9's browser is Chromium 66.
 // Measure it once, then let the stylesheet fall back to margins where needed.

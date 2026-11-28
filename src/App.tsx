@@ -9,6 +9,7 @@ import SettingsScreen from './components/Settings';
 import SignIn from './components/SignIn';
 import { Icon, type IconName } from './components/Icons';
 import { useAuth } from './lib/auth';
+import { loadInvite, saveInvite } from './lib/invite';
 import { countsOf, useStore } from './lib/store';
 import type { TabId } from './lib/types';
 
@@ -46,9 +47,36 @@ function RefreshIcon() {
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('overview');
-  const { state, sync, refreshNow } = useStore();
+  const { state, sync, refreshNow, joinSharedEvent } = useStore();
   const { session } = useAuth();
   const counts = countsOf(state);
+
+  // A code that arrived in a link. It stays here until this account is on that
+  // event (a request waiting for approval counts), so a link opened before
+  // signing in still works afterwards.
+  const [invite, setInvite] = useState<string | null>(loadInvite);
+
+  useEffect(() => {
+    if (!invite) return;
+    if (invite === sync.code || invite === sync.pendingCode) {
+      saveInvite(null);
+      setInvite(null);
+    }
+  }, [invite, sync.code, sync.pendingCode]);
+
+  const dismissInvite = () => {
+    saveInvite(null);
+    setInvite(null);
+  };
+
+  const acceptInvite = () => {
+    if (!invite) return;
+    const question = sync.code
+      ? `Join ${invite}?\n\nAn admin on ${invite} approves this account first. Once they do, the list here is replaced by ${invite}'s roster. Nothing on ${sync.code} is changed.`
+      : `Join ${invite}?\n\nAn admin on ${invite} approves this phone before its roster opens here. If nobody has claimed the code yet, you become its admin.`;
+    if (!confirm(question)) return;
+    void joinSharedEvent(invite);
+  };
 
   const [pull, setPull] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -218,6 +246,29 @@ export default function App() {
         </header>
 
         <main className="content">
+          {invite && invite !== sync.code ? (
+            <div className="banner ok" style={{ marginBottom: 12 }}>
+              <div>
+                <strong>You were invited to {invite}.</strong>
+                <p className="hint" style={{ marginTop: 4 }}>
+                  You are signed in as {session.user.email}. Joining asks an admin on {invite} to
+                  approve this account before its roster opens here.
+                </p>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <button
+                    className="btn sm primary"
+                    onClick={acceptInvite}
+                    disabled={sync.status === 'syncing'}
+                  >
+                    Join {invite}
+                  </button>
+                  <button className="btn sm ghost" onClick={dismissInvite}>
+                    Not now
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
           {/* A roster that stopped reaching the server would otherwise look
               perfectly fine on this device, so say it on every screen. */}
           {sync.code && (sync.status === 'error' || sync.status === 'offline') ? (
