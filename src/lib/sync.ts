@@ -1,6 +1,11 @@
 import { API_BASE, ApiError } from './api';
 import { authHeaders, expireSession } from './auth';
-import type { AppState, Family, MeetingSpot, Role } from './types';
+import { normalise } from './merge';
+import type { AppState, Role } from './types';
+
+// The merge rules live in one place so the probe can exercise the same code the
+// app ships (see src/lib/merge.ts).
+export { mergeStates, normalise } from './merge';
 
 const META_KEY = 'crusade-transport.sync.v1';
 const LEFT_KEY = 'crusade-transport.sync.left.v1';
@@ -91,96 +96,6 @@ export function saveSyncMeta(meta: SyncMeta | null): void {
   } catch {
     /* blocked storage: sharing simply will not survive a reload */
   }
-}
-
-const stamp = (value: unknown) =>
-  typeof value === 'number' && Number.isFinite(value) ? value : 0;
-
-const tombstoneList = (value: unknown): string[] =>
-  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
-
-/** Puts every record in a known shape so two devices compare the same way. */
-export function normalise(input: AppState): AppState {
-  return {
-    version: 1,
-    settings: {
-      ...input.settings,
-      updatedAt: stamp(input.settings?.updatedAt),
-    },
-    families: (input.families ?? []).map((family) => ({
-      ...family,
-      updatedAt: stamp(family.updatedAt),
-      removed: family.removed === true,
-    })),
-    spots: (input.spots ?? []).map((spot) => ({
-      ...spot,
-      updatedAt: stamp(spot.updatedAt),
-      removed: spot.removed === true,
-    })),
-    messages: [...(input.messages ?? [])],
-    messageTombstones: tombstoneList(input.messageTombstones),
-  };
-}
-
-function mergeRecords<T extends { id: string; updatedAt?: number; removed?: boolean }>(
-  local: T[],
-  remote: T[],
-): T[] {
-  const records = new Map<string, T>();
-  for (const record of local) records.set(record.id, record);
-  for (const record of remote) {
-    const existing = records.get(record.id);
-    if (!existing) {
-      records.set(record.id, record);
-      continue;
-    }
-    // A deletion arrives as the record itself, marked `removed`, and outranks
-    // any live copy whatever the times say: two devices used to settle a
-    // removal by comparing wall clocks, so a phone running a few minutes fast
-    // kept bringing its copy back.
-    if (existing.removed !== true && record.removed === true) {
-      records.set(record.id, record);
-      continue;
-    }
-    if (existing.removed === true) continue;
-    if (stamp(record.updatedAt) > stamp(existing.updatedAt)) {
-      records.set(record.id, record);
-    }
-  }
-  return [...records.values()];
-}
-
-/**
- * Union of both copies. Records carry `updatedAt`, so the newest edit of a
- * household or landmark wins while edits to different households are kept.
- */
-export function mergeStates(local: AppState, remote: AppState): AppState {
-  const mine = normalise(local);
-  const theirs = normalise(remote);
-
-  const localSettings = stamp(mine.settings.updatedAt);
-  const remoteSettings = stamp(theirs.settings.updatedAt);
-  const settings =
-    remoteSettings >= localSettings ? theirs.settings : mine.settings;
-
-  const cleared = new Set<string>([
-    ...(mine.messageTombstones ?? []),
-    ...(theirs.messageTombstones ?? []),
-  ]);
-  const messages = new Map<string, AppState['messages'][number]>();
-  for (const message of [...theirs.messages, ...mine.messages]) {
-    if (cleared.has(message.id)) continue;
-    messages.set(message.id, message);
-  }
-
-  return {
-    version: 1,
-    settings,
-    families: mergeRecords<Family>(mine.families, theirs.families),
-    spots: mergeRecords<MeetingSpot>(mine.spots, theirs.spots),
-    messages: [...messages.values()].sort((a, b) => (a.at < b.at ? 1 : -1)),
-    messageTombstones: [...cleared],
-  };
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {

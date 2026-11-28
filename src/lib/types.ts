@@ -15,6 +15,10 @@ export interface Member {
   phone?: string;
   attendance: Attendance;
   homeState: HomeState;
+  /** Merge counter, bumped whenever this person is edited on this device. */
+  seq?: number;
+  /** Removed here. The flag travels with the person so a merge keeps them gone. */
+  gone?: boolean;
 }
 
 export interface Family {
@@ -28,8 +32,13 @@ export interface Family {
   ownTransport: boolean;
   notes: string;
   members: Member[];
-  /** Local edit time, used to merge two devices' copies. */
+  /** Local edit time. Only used for records written before `seq` existed. */
   updatedAt?: number;
+  /**
+   * Merge counter. It only ever moves forward, so the newest edit wins without
+   * trusting any phone's clock.
+   */
+  seq?: number;
   /**
    * Removed here. The flag travels with the record, so a deletion survives a
    * merge with another device whatever that device's clock says.
@@ -45,6 +54,7 @@ export interface MeetingSpot {
   lng?: number;
   notes: string;
   updatedAt?: number;
+  seq?: number;
   /** Removed here, and it stays removed after a merge. */
   removed?: boolean;
 }
@@ -73,6 +83,7 @@ export interface Settings {
   clusterRadiusKm: number;
   snapRadiusKm: number;
   updatedAt?: number;
+  seq?: number;
 }
 
 export type TabId =

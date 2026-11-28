@@ -32,6 +32,7 @@ import {
   type SyncMeta,
   type SyncStatus,
 } from './sync';
+import { nextSeq, seqOf } from './merge';
 import type {
   AppState,
   Attendance,
@@ -123,6 +124,12 @@ interface SyncActions {
   /** Stops sharing: the list stays on this phone as a device-only roster. */
   leaveSharedEvent: () => void;
   syncNow: () => Promise<void>;
+  /**
+   * Reads the roster even when this device thinks the revision has not moved,
+   * then sends anything still waiting here. Used by the Refresh button and by
+   * pulling the page down.
+   */
+  refreshNow: () => Promise<void>;
 }
 
 interface Store extends SyncActions {
@@ -172,6 +179,29 @@ export function useNow(): number {
   return useContext(NowContext);
 }
 
+/** Bumps a record so its edit outranks every copy already on other phones. */
+function touched<T extends { seq?: number }>(record: T): T {
+  return { ...record, seq: nextSeq(record), updatedAt: Date.now() };
+}
+
+/** A person edited on their own, so two people in one household do not collide. */
+function touchedMember(member: Member): Member {
+  return { ...member, seq: nextSeq(member) };
+}
+
+/** Whether two copies of a person differ in anything but the merge counter. */
+function sameMember(a: Member, b: Member): boolean {
+  const shape = (member: Member) => JSON.stringify({ ...member, seq: 0 });
+  return shape(a) === shape(b);
+}
+
+/** A household's own counter stays ahead of the people it carries. */
+function touchedFamily(family: Family, members: Member[] = family.members): Family {
+  let highest = seqOf(family);
+  for (const member of members) highest = Math.max(highest, seqOf(member));
+  return { ...family, members, seq: highest + 1, updatedAt: Date.now() };
+}
+
 function applyIntent(
   family: Family,
   memberId: string | undefined,
@@ -187,13 +217,25 @@ function applyIntent(
     if (!targets.some((t) => t.id === m.id)) return m;
     switch (intent) {
       case 'arrived':
-        return { ...m, attendance: 'arrived' as Attendance };
+        return m.attendance === 'arrived'
+          ? m
+          : touchedMember({ ...m, attendance: 'arrived' as Attendance });
       case 'ready':
-        return { ...m, attendance: 'arrived' as Attendance, homeState: 'ready' as HomeState };
+        return m.attendance === 'arrived' && m.homeState === 'ready'
+          ? m
+          : touchedMember({
+              ...m,
+              attendance: 'arrived' as Attendance,
+              homeState: 'ready' as HomeState,
+            });
       case 'going':
-        return m.attendance === 'arrived' ? m : { ...m, attendance: 'going' as Attendance };
+        return m.attendance === 'arrived'
+          ? m
+          : touchedMember({ ...m, attendance: 'going' as Attendance });
       case 'declined':
-        return { ...m, attendance: 'not_going' as Attendance };
+        return m.attendance === 'not_going'
+          ? m
+          : touchedMember({ ...m, attendance: 'not_going' as Attendance });
       default:
         return m;
     }
@@ -328,7 +370,7 @@ function useSharedRoster(
     }
   }, [applyMeta, markPending, rememberPendingJoin, setState]);
 
-  const pullNow = useCallback(async (): Promise<boolean> => {
+  const pullNow = useCallback(async (force = false): Promise<boolean> => {
     const current = metaRef.current;
     if (!current) return false;
     // A waiting request has no roster to read yet; asking again would only 403.
@@ -344,7 +386,7 @@ function useSharedRoster(
       // A poll usually finds the revision it left behind. Merging and
       // re-serialising the whole roster every 15 seconds is wasted work on a
       // slow phone, so only do it when the server actually moved.
-      if (pushedRef.current && remote.revision === current.revision) {
+      if (!force && pushedRef.current && remote.revision === current.revision) {
         if (remote.role && remote.role !== current.role) {
           applyMeta({ ...current, role: remote.role });
         }
@@ -605,6 +647,11 @@ function useSharedRoster(
     await pushNow();
   }, [pullNow, pushNow]);
 
+  const refreshNow = useCallback(async (): Promise<void> => {
+    await pullNow(true);
+    await pushNow();
+  }, [pullNow, pushNow]);
+
   // Signing in, out or up changes who may read this code, so re-check at once.
   // A pending request belongs to one account, so another account drops it.
   useEffect(() => {
@@ -743,6 +790,7 @@ function useSharedRoster(
       cancelPendingJoin,
       leaveSharedEvent,
       syncNow,
+      refreshNow,
     }),
     [
       sync,
@@ -753,6 +801,7 @@ function useSharedRoster(
       cancelPendingJoin,
       leaveSharedEvent,
       syncNow,
+      refreshNow,
     ],
   );
 }
@@ -775,7 +824,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const visible = useMemo<AppState>(
     () => ({
       ...state,
-      families: state.families.filter((family) => !family.removed),
+      // Removed people stay in storage as tombstones but never reach a screen.
+      families: state.families
+        .filter((family) => !family.removed)
+        .map((family) =>
+          family.members.some((member) => member.gone === true)
+            ? { ...family, members: family.members.filter((member) => member.gone !== true) }
+            : family,
+        ),
       spots: state.spots.filter((spot) => !spot.removed),
     }),
     [state],
@@ -796,11 +852,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateSettings: (patch) =>
         setState((current) => ({
           ...current,
-          settings: { ...current.settings, ...patch, updatedAt: Date.now() },
+          settings: {
+            ...current.settings,
+            ...patch,
+            seq: nextSeq(current.settings),
+            updatedAt: Date.now(),
+          },
         })),
       saveFamily: (family) =>
         setState((current) => {
-          const next: Family = { ...family, updatedAt: Date.now(), removed: false };
+          const previous = current.families.find((f) => f.id === family.id);
+          const keep = new Set(family.members.map((member) => member.id));
+          // Only a person who actually changed gets a new counter; bumping one
+          // who did not would let a stale copy outrank a newer edit elsewhere.
+          const members = family.members.map((member) => {
+            const before = previous?.members.find((m) => m.id === member.id);
+            return before && sameMember(before, member)
+              ? { ...member, gone: false }
+              : touchedMember({ ...member, gone: false });
+          });
+          // A person taken out in the editor stays as a tombstone, so a merge
+          // with another phone cannot bring them back.
+          for (const member of previous?.members ?? []) {
+            if (keep.has(member.id) || member.gone === true) continue;
+            members.push({ ...member, gone: true, seq: nextSeq(member) });
+          }
+          const next = touchedFamily({ ...family, removed: false }, members);
           const exists = current.families.some((f) => f.id === family.id);
           return {
             ...current,
@@ -813,61 +890,62 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((current) => ({
           ...current,
           families: current.families.map((f) =>
-            f.id === id ? { ...f, removed: true, updatedAt: Date.now() } : f,
+            f.id === id ? touched({ ...f, removed: true }) : f,
           ),
         })),
       setAttendance: (familyId, memberId, attendance) =>
         setState((current) => ({
           ...current,
-          families: current.families.map((f) =>
-            f.id !== familyId
-              ? f
-              : {
-                  ...f,
-                  updatedAt: Date.now(),
-                  members: f.members.map((m) =>
-                    m.id === memberId
-                      ? {
-                          ...m,
-                          attendance,
-                          homeState: attendance === 'not_going' ? 'pending' : m.homeState,
-                        }
-                      : m,
-                  ),
-                },
-          ),
+          families: current.families.map((f) => {
+            if (f.id !== familyId) return f;
+            return touchedFamily(
+              f,
+              f.members.map((m) =>
+                m.id === memberId
+                  ? touchedMember({
+                      ...m,
+                      attendance,
+                      homeState: attendance === 'not_going' ? 'pending' : m.homeState,
+                    })
+                  : m,
+              ),
+            );
+          }),
         })),
       setHomeState: (familyId, memberId, homeState) =>
         setState((current) => ({
           ...current,
-          families: current.families.map((f) =>
-            f.id !== familyId
-              ? f
-              : {
-                  ...f,
-                  updatedAt: Date.now(),
-                  members: f.members.map((m) =>
-                    m.id === memberId ? { ...m, homeState } : m,
-                  ),
-                },
-          ),
+          families: current.families.map((f) => {
+            if (f.id !== familyId) return f;
+            return touchedFamily(
+              f,
+              f.members.map((m) =>
+                m.id === memberId ? touchedMember({ ...m, homeState }) : m,
+              ),
+            );
+          }),
         })),
       markEveryoneReady: () =>
         setState((current) => ({
           ...current,
-          families: current.families.map((f) => ({
-            ...f,
-            updatedAt: Date.now(),
-            members: f.members.map((m) =>
-              m.attendance === 'arrived' || m.attendance === 'going'
-                ? { ...m, attendance: 'arrived' as Attendance, homeState: 'ready' as HomeState }
-                : m,
+          families: current.families.map((f) =>
+            touchedFamily(
+              f,
+              f.members.map((m) => {
+                if (m.attendance !== 'arrived' && m.attendance !== 'going') return m;
+                if (m.attendance === 'arrived' && m.homeState === 'ready') return m;
+                return touchedMember({
+                  ...m,
+                  attendance: 'arrived' as Attendance,
+                  homeState: 'ready' as HomeState,
+                });
+              }),
             ),
-          })),
+          ),
         })),
       saveSpot: (spot) =>
         setState((current) => {
-          const next: MeetingSpot = { ...spot, updatedAt: Date.now(), removed: false };
+          const next: MeetingSpot = touched({ ...spot, removed: false });
           const exists = current.spots.some((s) => s.id === spot.id);
           return {
             ...current,
@@ -880,7 +958,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((current) => ({
           ...current,
           spots: current.spots.map((s) =>
-            s.id === id ? { ...s, removed: true, updatedAt: Date.now() } : s,
+            s.id === id ? touched({ ...s, removed: true }) : s,
           ),
         })),
       logMessage: (input) => {
@@ -902,7 +980,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((current) => ({
           ...current,
           families: current.families.map((f) =>
-            f.id === family.id ? { ...f, members, updatedAt: Date.now() } : f,
+            f.id === family.id ? touchedFamily(f, members) : f,
           ),
           messages: [message, ...current.messages],
         }));
@@ -915,11 +993,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const before = message.before;
           return {
             ...current,
-            families: current.families.map((f) =>
-              f.id === message.familyId
-                ? { ...f, members: before, updatedAt: Date.now() }
-                : f,
-            ),
+            families: current.families.map((f) => {
+              if (f.id !== message.familyId) return f;
+              // The restored people get fresh counters, so a phone still holding
+              // the earlier copy cannot undo this undo.
+              const members = before.map((member) => {
+                const live = f.members.find((m) => m.id === member.id);
+                return live && sameMember(live, member) ? member : touchedMember(member);
+              });
+              return touchedFamily(f, members);
+            }),
             // The undo has to outlive a sync: another device may still hold the
             // message, and a merge would otherwise restore it along with the
             // statuses it had changed.
@@ -933,7 +1016,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           messages: current.messages.filter((m) => m.id !== id),
           messageTombstones: tombstonedMessages(current, id),
         })),
-      replaceState: (next) => setState(next),
+      replaceState: (next) =>
+        setState(() => ({
+          ...next,
+          settings: { ...next.settings, seq: nextSeq(next.settings), updatedAt: Date.now() },
+          families: next.families.map((family) => touchedFamily(family)),
+          spots: next.spots.map((spot) => touched(spot)),
+        })),
       resetDemo: () => setState(seedState()),
       clearAll: () =>
         setState((current) => {
@@ -947,9 +1036,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             families: current.families.map((family) => ({
               ...family,
               removed: true,
+              seq: nextSeq(family),
               updatedAt: at,
             })),
-            spots: current.spots.map((spot) => ({ ...spot, removed: true, updatedAt: at })),
+            spots: current.spots.map((spot) => ({
+              ...spot,
+              removed: true,
+              seq: nextSeq(spot),
+              updatedAt: at,
+            })),
             messages: [],
             messageTombstones: [
               ...new Set([
@@ -967,6 +1062,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       cancelPendingJoin: roster.cancelPendingJoin,
       leaveSharedEvent: roster.leaveSharedEvent,
       syncNow: roster.syncNow,
+      refreshNow: roster.refreshNow,
     };
   }, [visible, roster]);
 

@@ -8,12 +8,22 @@ that **"the syncing problem is still not solved"**. Everything below is either
 measured against the live deployment or cited to a line in this repo; where
 something is a guess it says so.
 
+> **Update, 28 November 2026 — both merge faults are fixed in 1.9.**
+> Household people are now merged one by one, and ordering comes from a
+> per-record counter (`seq`) instead of the phone's clock. The rules moved to
+> `src/lib/merge.ts`, the probe now imports that real module instead of a copy,
+> and its two fault fixtures pass: **18/18 checks** against production
+> (`handover/sync-probe-results.json`). The website is deployed and APK 1.9 is
+> built. Sections 0.1, 0.2 and the "Merge" line in section 2 describe 1.7, when
+> the faults were still open.
+
 ---
 
 ## 0. Read this first
 
-1. The server side of sync is **working** — a fresh end-to-end probe passed
-   15/17 checks against production (section 3).
+1. The server side of sync was **working** — a probe passed 15/17 checks
+   against production (section 3). The two failures were client-side and are
+   fixed in 1.9 (see the update above).
 2. Both failures are in the **client merge rules**, and both are silent data
    loss: a device's edit can be dropped and even reverted while the UI still
    says "Up to date". That is the strongest candidate for the complaint.
@@ -73,8 +83,12 @@ missed detail matters because these all look identical to a user:
   roles in `event_members(code, user_id, role, status)`. `status` is `active` or
   `pending`; a join is pending until an admin approves it.
 - **Merge**: the client merges, the server does not. `mergeStates()` in
-  `src/lib/sync.ts:157` unions records by id, taking the one with the larger
-  `updatedAt`, with deletions (`removed: true`) always winning.
+  `src/lib/merge.ts` unions records by id. Each record carries a counter `seq`
+  that only moves forward, and the higher counter wins, with a deletion
+  (`removed: true`) always final. People inside a household are merged
+  individually by member id, so two phones editing two different people of one
+  family both keep their edit. `updatedAt` is only the fallback for records
+  written before counters existed.
 - **Polling**: pull on open, on `focus`/`online`/visibility change, and every
   15 s while visible. Push is debounced 1.2 s after an edit. `src/lib/store.tsx:633-700`.
 
@@ -89,7 +103,7 @@ missed detail matters because these all look identical to a user:
 | Pending-join status poll | `src/lib/store.tsx:546`, effect at `src/lib/store.tsx:701` |
 | Debounced push after an edit | `src/lib/store.tsx:619` |
 | Pull/poll effect | `src/lib/store.tsx:633` (interval at `:659`) |
-| Merge rules | `src/lib/sync.ts:125` (`mergeRecords`), `:157` (`mergeStates`) |
+| Merge rules | `src/lib/merge.ts` (`mergeStates`, `mergeFamily`, `mergeMembers`) |
 | Schema/migrations | `worker.js:141` (`ensureSchema`) |
 | Server-side deletion folding | `worker.js:593` (`foldRemovals`) |
 | Read/write roster | `worker.js:630`, `worker.js:742` |

@@ -10,6 +10,7 @@ import {
   type EventMember,
 } from '../lib/auth';
 import { useNow, useStore } from '../lib/store';
+import { loadThemeChoice, saveThemeChoice, type ThemeChoice } from '../lib/theme';
 import { CopyButton, LocateButton, timeAgo } from './ui';
 import { Icon } from './Icons';
 import type { AppState } from '../lib/types';
@@ -28,6 +29,49 @@ function SyncLine({ sync, now }: { sync: SyncInfo; now: number }) {
     return <>Up to date · synced {timeAgo(new Date(sync.lastSyncedAt).toISOString(), now)}</>;
   }
   return <>Connected — changes sync automatically.</>;
+}
+
+const THEMES: { id: ThemeChoice; label: string }[] = [
+  { id: 'system', label: 'Match device' },
+  { id: 'light', label: 'Light' },
+  { id: 'dark', label: 'Dark' },
+];
+
+/** A display preference for this device only; it is never part of the roster. */
+function AppearanceCard() {
+  const [choice, setChoice] = useState<ThemeChoice>(loadThemeChoice);
+
+  const pick = (next: ThemeChoice) => {
+    setChoice(next);
+    saveThemeChoice(next);
+  };
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h2>Appearance</h2>
+          <p className="card-sub">
+            Dark is easier on the eyes at night. This setting stays on this device.
+          </p>
+        </div>
+      </div>
+      <div className="card-body">
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+          {THEMES.map((theme) => (
+            <button
+              key={theme.id}
+              className={`btn sm ${choice === theme.id ? 'primary' : 'ghost'}`}
+              aria-pressed={choice === theme.id}
+              onClick={() => pick(theme.id)}
+            >
+              {theme.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export default function SettingsScreen() {
@@ -155,6 +199,8 @@ export default function SettingsScreen() {
           <PasswordCard />
         </div>
       </div>
+
+      <AppearanceCard />
 
       <div className="card">
         <div className="card-head">

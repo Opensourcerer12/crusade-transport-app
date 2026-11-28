@@ -3,7 +3,13 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import { AuthProvider } from './lib/auth';
 import { NowProvider, StoreProvider } from './lib/store';
+import { applyTheme, loadThemeChoice, watchSystemTheme } from './lib/theme';
 import './styles.css';
+
+// index.html sets this before the first paint; this keeps it right if storage
+// was cleared and follows the device while "Match device" is chosen.
+applyTheme(loadThemeChoice());
+watchSystemTheme();
 
 // Flex `gap` only works from Chromium 84; EMUI 9's browser is Chromium 66.
 // Measure it once, then let the stylesheet fall back to margins where needed.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import AttendanceScreen from './components/Attendance';
 import Dashboard from './components/Dashboard';
 import Families from './components/Families';
@@ -22,15 +22,110 @@ const NAV: { id: TabId; label: string; short: string; icon: IconName }[] = [
   { id: 'settings', label: 'Settings', short: 'Settings', icon: 'sliders' },
 ];
 
+/** How far a finger has to travel before letting go refreshes the roster. */
+const PULL_TRIGGER = 56;
+
+function RefreshIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="15"
+      height="15"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 11a8 8 0 1 0-2.4 5.7" />
+      <path d="M20 4v7h-7" />
+    </svg>
+  );
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabId>('overview');
-  const { state, sync } = useStore();
+  const { state, sync, refreshNow } = useStore();
   const { session } = useAuth();
   const counts = countsOf(state);
+
+  const [pull, setPull] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
+
+  const refresh = useCallback(async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    try {
+      await refreshNow();
+    } finally {
+      refreshingRef.current = false;
+      setRefreshing(false);
+    }
+  }, [refreshNow]);
 
   useEffect(() => {
     window.scrollTo({ top: 0 });
   }, [tab]);
+
+  // Pulling down at the top of the page asks the server again. A phone has no
+  // other obvious place to put that gesture, and the laptop gets the button.
+  useEffect(() => {
+    if (!sync.code) return;
+    let startY = 0;
+    let distance = 0;
+    let active = false;
+
+    const atTop = () => {
+      const scroller = document.scrollingElement ?? document.documentElement;
+      return scroller.scrollTop <= 0;
+    };
+
+    const start = (event: TouchEvent) => {
+      if (event.touches.length !== 1 || !atTop()) return;
+      active = true;
+      startY = event.touches[0].clientY;
+      distance = 0;
+    };
+
+    const move = (event: TouchEvent) => {
+      if (!active) return;
+      const delta = event.touches[0].clientY - startY;
+      if (delta <= 0 || !atTop()) {
+        active = false;
+        distance = 0;
+        setPull(0);
+        return;
+      }
+      // Hold the page still while the gesture is running, so the pull is not
+      // swallowed by the WebView's own overscroll.
+      if (delta > 8 && event.cancelable) event.preventDefault();
+      distance = Math.min(84, delta * 0.45);
+      setPull(distance);
+    };
+
+    const end = () => {
+      if (!active) return;
+      active = false;
+      const trigger = distance >= PULL_TRIGGER;
+      distance = 0;
+      setPull(0);
+      if (trigger) void refresh();
+    };
+
+    window.addEventListener('touchstart', start, { passive: true });
+    window.addEventListener('touchmove', move, { passive: false });
+    window.addEventListener('touchend', end);
+    window.addEventListener('touchcancel', end);
+    return () => {
+      window.removeEventListener('touchstart', start);
+      window.removeEventListener('touchmove', move);
+      window.removeEventListener('touchend', end);
+      window.removeEventListener('touchcancel', end);
+    };
+  }, [refresh, sync.code]);
 
   const badges: Partial<Record<TabId, number>> = {
     families: counts.families,
@@ -91,6 +186,17 @@ export default function App() {
       </aside>
 
       <div className="main">
+        <div
+          className={`pull${refreshing ? ' busy' : ''}`}
+          style={{ height: refreshing ? 30 : pull, opacity: refreshing ? 1 : Math.min(1, pull / PULL_TRIGGER) }}
+          aria-live="polite"
+        >
+          {refreshing
+            ? 'Checking the shared roster…'
+            : pull >= PULL_TRIGGER
+              ? 'Release to refresh'
+              : 'Pull to refresh'}
+        </div>
         <header className="topbar">
           <div className="topbar-title">
             <h1>{titles[tab].title}</h1>
@@ -99,6 +205,15 @@ export default function App() {
           <div className="topbar-actions">
             <span className="pill arrived">{counts.arrived} at venue</span>
             <span className="pill ready">{counts.ready} ready</span>
+            <button
+              className="btn sm ghost refresh-btn"
+              onClick={() => void refresh()}
+              disabled={refreshing}
+              title="Read the shared roster now"
+            >
+              <RefreshIcon />
+              <span className="hide-sm">{refreshing ? 'Refreshing…' : 'Refresh'}</span>
+            </button>
           </div>
         </header>
 

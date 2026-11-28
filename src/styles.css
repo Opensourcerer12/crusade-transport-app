@@ -1453,3 +1453,212 @@ table.table {
 .no-flex-gap .seg > * {
   margin-bottom: 4px;
 }
+
+/* ---------- refresh ---------- */
+
+.refresh-btn svg {
+  display: block;
+}
+
+.refresh-btn:disabled {
+  opacity: 0.6;
+}
+
+/* The pull-to-refresh strip: it grows with the finger and collapses on release. */
+.pull {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-3);
+  background: var(--paper);
+  transition: height 130ms ease;
+}
+
+.pull.busy {
+  color: var(--accent);
+}
+
+/* ---------- dark theme ---------- */
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --paper: #0f1619;
+  --card: #172125;
+  --ink: #e7edee;
+  --ink-2: #a8b7bb;
+  --ink-3: #7e8f95;
+  --line: #253236;
+  --line-strong: #33454b;
+  --accent: #58d3a8;
+  --accent-soft: #143329;
+  --amber: #e5ae5d;
+  --amber-soft: #322717;
+  --red: #f0938a;
+  --red-soft: #35211e;
+  --blue: #8fbbe4;
+  --blue-soft: #16283a;
+  --violet: #bda9f0;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.55), 0 3px 10px -6px rgba(0, 0, 0, 0.9);
+}
+
+[data-theme='dark'] body {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+[data-theme='dark'] .topbar {
+  background: rgba(23, 33, 37, 0.97);
+}
+
+[data-theme='dark'] .input,
+[data-theme='dark'] .select,
+[data-theme='dark'] .textarea {
+  background: #111a1d;
+  color: var(--ink);
+}
+
+[data-theme='dark'] .input::placeholder,
+[data-theme='dark'] .textarea::placeholder {
+  color: var(--ink-3);
+}
+
+[data-theme='dark'] .btn.primary {
+  color: #06120e;
+}
+
+[data-theme='dark'] .btn.danger {
+  color: #1d0d0b;
+}
+
+[data-theme='dark'] .seg {
+  background: #1a2428;
+}
+
+[data-theme='dark'] .seg button.active {
+  background: #28363a;
+  color: var(--ink);
+}
+
+[data-theme='dark'] .sheet-foot {
+  background: #1a2428;
+}
+
+[data-theme='dark'] .table th {
+  background: #1b262a;
+}
+
+[data-theme='dark'] .table td {
+  border-bottom-color: var(--line);
+}
+
+[data-theme='dark'] .table tr:hover td {
+  background: #1b262a;
+}
+
+[data-theme='dark'] .message {
+  border-bottom-color: var(--line);
+}
+
+[data-theme='dark'] .message-text {
+  background: #1d282c;
+}
+
+[data-theme='dark'] .chip,
+[data-theme='dark'] .seats,
+[data-theme='dark'] .step:hover,
+[data-theme='dark'] .ride-head {
+  background: #1d282c;
+}
+
+[data-theme='dark'] .ride,
+[data-theme='dark'] .map-card {
+  background: var(--card);
+}
+
+[data-theme='dark'] .pill {
+  background: #223034;
+  color: var(--ink-2);
+}
+
+[data-theme='dark'] .pill.going,
+[data-theme='dark'] .pill.intent-going {
+  background: #16362c;
+  color: #8ce0c2;
+}
+
+[data-theme='dark'] .pill.arrived,
+[data-theme='dark'] .pill.intent-arrived {
+  background: #13303d;
+  color: #9ed6ef;
+}
+
+[data-theme='dark'] .pill.ready,
+[data-theme='dark'] .pill.intent-ready {
+  background: #241f38;
+  color: #c3b1f5;
+}
+
+[data-theme='dark'] .pill.maybe,
+[data-theme='dark'] .pill.intent-unknown {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+[data-theme='dark'] .pill.not_going,
+[data-theme='dark'] .pill.intent-declined {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+[data-theme='dark'] .pill.invited {
+  background: #22292c;
+  color: var(--ink-2);
+}
+
+[data-theme='dark'] .pill.collected {
+  background: #1c2c24;
+  color: #a5ceb4;
+}
+
+[data-theme='dark'] .pill.muted {
+  background: #1e282c;
+  color: var(--ink-3);
+}
+
+[data-theme='dark'] .banner {
+  background: var(--blue-soft);
+  color: #bcd9f2;
+  border-color: #274056;
+}
+
+[data-theme='dark'] .banner.warn {
+  background: var(--amber-soft);
+  color: #f0c98c;
+  border-color: #4b3a1d;
+}
+
+[data-theme='dark'] .banner.ok {
+  background: var(--accent-soft);
+  color: #8fe3c1;
+  border-color: #1e4b3c;
+}
+
+[data-theme='dark'] .sketch {
+  background-color: #16211f;
+  background-image: linear-gradient(rgba(88, 211, 168, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(88, 211, 168, 0.07) 1px, transparent 1px);
+}
+
+[data-theme='dark'] .sketch-dot .lbl {
+  color: #dbe7e3;
+  background: rgba(15, 22, 25, 0.82);
+}
+
+[data-theme='dark'] .map-legend {
+  background: rgba(23, 33, 37, 0.7);
+  border-top-color: rgba(255, 255, 255, 0.08);
+}

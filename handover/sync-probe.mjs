@@ -3,8 +3,8 @@
  *
  * Runs two throwaway accounts against one throwaway event on a deployment and
  * checks the whole shared-roster path: join + admin approval, push, pull,
- * stale-revision conflict, deletion tombstones, and a copy of the client's
- * merge rules (src/lib/sync.ts) applied offline to two diverging devices.
+ * stale-revision conflict, deletion tombstones, and the client's real merge
+ * rules (src/lib/merge.ts) applied offline to two diverging devices.
  *
  *   node handover/sync-probe.mjs                      # live production
  *   BASE=http://127.0.0.1:8787 node handover/sync-probe.mjs   # local wrangler
@@ -18,6 +18,9 @@
  */
 
 import { writeFile } from 'node:fs/promises';
+// Node 24 runs this TypeScript file directly, so the probe exercises the exact
+// merge code the app ships rather than a copy that can drift.
+import { mergeStates } from '../src/lib/merge.ts';
 
 const BASE = (process.env.BASE ?? 'https://crusade-transport-75kg9y.freebuff.site').replace(/\/+$/, '');
 const PASSWORD = 'testing-1234';
@@ -81,53 +84,6 @@ const roster = (families, updatedAt = 1) => ({
   messages: [],
   messageTombstones: [],
 });
-
-/* ---------- a faithful copy of src/lib/sync.ts merge rules ---------- */
-
-const stamp = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
-
-function mergeRecords(local, remote) {
-  const records = new Map();
-  for (const record of local) records.set(record.id, record);
-  for (const record of remote) {
-    const existing = records.get(record.id);
-    if (!existing) {
-      records.set(record.id, record);
-      continue;
-    }
-    if (existing.removed !== true && record.removed === true) {
-      records.set(record.id, record);
-      continue;
-    }
-    if (existing.removed === true) continue;
-    if (stamp(record.updatedAt) > stamp(existing.updatedAt)) records.set(record.id, record);
-  }
-  return [...records.values()];
-}
-
-function mergeStates(local, remote) {
-  const settings =
-    stamp(remote.settings.updatedAt) >= stamp(local.settings.updatedAt)
-      ? remote.settings
-      : local.settings;
-  const cleared = new Set([
-    ...(local.messageTombstones ?? []),
-    ...(remote.messageTombstones ?? []),
-  ]);
-  const messages = new Map();
-  for (const message of [...remote.messages, ...local.messages]) {
-    if (cleared.has(message.id)) continue;
-    messages.set(message.id, message);
-  }
-  return {
-    version: 1,
-    settings,
-    families: mergeRecords(local.families, remote.families),
-    spots: mergeRecords(local.spots, remote.spots),
-    messages: [...messages.values()].sort((a, b) => (a.at < b.at ? 1 : -1)),
-    messageTombstones: [...cleared],
-  };
-}
 
 /* ---------- scenario ---------- */
 
@@ -258,37 +214,80 @@ async function main() {
 
   /* ---------- offline merge, two devices, no network ---------- */
 
-  const base = roster([family('fam-1', 'Household', 1000)]);
+  // The two faults the 1.7 build shipped with, kept as fixtures: a merge must
+  // keep two people's edits inside one household, and it must not let a slow
+  // clock revert a newer edit.
+  const base = roster([family('fam-1', 'Household', 1000, { seq: 6 })]);
+  base.families[0].members.forEach((member) => {
+    member.seq = 5;
+  });
+
+  // Fault 1 — same household, two different people, edited at almost the same
+  // moment on two phones. The whole household used to be replaced by whichever
+  // copy had the later stamp, so one of these two edits vanished.
   const device1 = structuredClone(base);
   const device2 = structuredClone(base);
-
-  // Same household, two different members, edited at almost the same moment.
-  device1.families[0].members[0].attendance = 'arrived';
+  device1.families[0].members[0] = {
+    ...device1.families[0].members[0],
+    attendance: 'arrived',
+    seq: 6,
+  };
+  device1.families[0].seq = 7;
   device1.families[0].updatedAt = 2000;
-  device2.families[0].members[1].homeState = 'ready';
+  device2.families[0].members[1] = {
+    ...device2.families[0].members[1],
+    homeState: 'ready',
+    seq: 6,
+  };
+  device2.families[0].seq = 7;
   device2.families[0].updatedAt = 1999;
 
   const merged = mergeStates(device1, device2);
   const survivors = merged.families[0].members;
   const keptBoth = survivors[0].attendance === 'arrived' && survivors[1].homeState === 'ready';
-  const keptOne = survivors[0].attendance === 'arrived' || survivors[1].homeState === 'ready';
-  check('merge keeps edits to two different members of one household', keptBoth,
+  check(
+    'merge keeps edits to two different members of one household',
+    keptBoth,
     keptBoth
       ? 'both edits survive'
-      : keptOne
-        ? 'one edit was dropped (whole-record last-writer-wins)'
-        : 'both edits were dropped');
+      : `attendance="${survivors[0].attendance}", homeState="${survivors[1].homeState}"`,
+  );
 
-  // A phone whose clock runs five minutes slow edits after the other device.
-  const slowPhone = structuredClone(base);
-  slowPhone.families[0].name = 'Renamed by the slow phone';
-  slowPhone.families[0].updatedAt = 1000 - 5 * 60_000; // clock is behind
+  // Fault 2 — the phone whose clock runs five minutes slow makes the *later*
+  // edit, after pulling the other phone's. It carries the higher counter, so it
+  // wins even though its updatedAt is far older.
   const fastPhone = structuredClone(base);
-  fastPhone.families[0].notes = 'note from a phone with a correct clock';
-  fastPhone.families[0].updatedAt = 1000 + 60_000;
-  const skewMerged = mergeStates(slowPhone, fastPhone);
-  check('a slow clock cannot lose a later edit', skewMerged.families[0].name === 'Renamed by the slow phone',
-    `name now "${skewMerged.families[0].name}", updatedAt ${skewMerged.families[0].updatedAt}`);
+  fastPhone.families[0] = {
+    ...fastPhone.families[0],
+    notes: 'note from a phone with a correct clock',
+    seq: 7,
+    updatedAt: 1000 + 60_000,
+  };
+  const slowPhone = structuredClone(base);
+  slowPhone.families[0] = {
+    ...slowPhone.families[0],
+    name: 'Renamed by the slow phone',
+    seq: 8,
+    updatedAt: 1000 - 5 * 60_000,
+  };
+
+  const skewed = mergeStates(slowPhone, fastPhone);
+  const keptLate = skewed.families[0].name === 'Renamed by the slow phone';
+  check(
+    'a slow clock cannot lose a later edit',
+    keptLate,
+    `name "${skewed.families[0].name}", seq ${skewed.families[0].seq}, updatedAt ${skewed.families[0].updatedAt}`,
+  );
+
+  // Merging is order-independent, so both phones settle on the same document
+  // instead of pushing the same edits at each other forever.
+  const forwards = JSON.stringify(mergeStates(device1, device2));
+  const backwards = JSON.stringify(mergeStates(device2, device1));
+  check(
+    'both phones settle on the same list',
+    forwards === backwards,
+    forwards === backwards ? 'merge is symmetric' : 'merge order changes the result',
+  );
 
   await writeFile(
     new URL('./sync-probe-results.json', import.meta.url),

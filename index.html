@@ -16,6 +16,19 @@
         };
       }
       if (!window.globalThis) window.globalThis = window;
+      /* Paint in the right theme before the first frame, so a night-time
+         launch does not flash a white screen. */
+      try {
+        var choice = localStorage.getItem('crusade-transport.theme.v1');
+        var dark =
+          choice === 'dark' ||
+          (choice !== 'light' &&
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      } catch (error) {
+        document.documentElement.setAttribute('data-theme', 'light');
+      }
     </script>
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
