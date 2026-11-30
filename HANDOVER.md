@@ -16,6 +16,15 @@ something is a guess it says so.
 > (`handover/sync-probe-results.json`). The website is deployed and APK 1.9 is
 > built. Sections 0.1, 0.2 and the "Merge" line in section 2 describe 1.7, when
 > the faults were still open.
+>
+> **Update, 30 November 2026 — sidebar redesign, WhatsApp bot, APK 1.14.**
+> The UI is one sidebar now: a 268 px rail on a laptop, and the same panel as a
+> drawer behind a hamburger on a phone. The WhatsApp line answers for itself —
+> the bot went out with the webhook and is deployed to production (operation
+> `deploy-20261130-web-bot-1`, 29 Nov 2026 23:10 UTC). APK **1.14**
+> (versionCode 14) sits in `release/Crusade-Transport-1.14.apk` and fixes 1.13,
+> where the phone drawer dimmed the screen but never appeared. Section 12 covers
+> both.
 
 ---
 
@@ -58,7 +67,7 @@ missed detail matters because these all look identical to a user:
 | 5 | Are both devices signed in as the **same account or different accounts**, and is each one approved? (Settings → Who has access, or the "Waiting for approval" banner.) | A pending or unclaimed account is deliberately read-only and cannot push. |
 | 6 | What do the counts say on each device (`N families · N landmarks · N messages`, bottom of Settings)? | Shows whether the rosters have drifted or are merely merged differently. |
 | 7 | Is either device's clock wrong (compare its time to the laptop's)? | Merge order is decided by the phone's wall clock (section 4.2); a slow clock loses. |
-| 8 | Which app version is on each phone (Android → App info)? | Current build is 1.7 (versionCode 8). 1.6 and earlier do not understand pending joins. |
+| 8 | Which app version is on each phone (Android → App info)? | Current build is 1.14 (versionCode 14). 1.13's drawer only dimmed the screen on a phone, and 1.6 and earlier do not understand pending joins. |
 | 9 | Does pressing **Sync now** change anything, and does the status line change? | If the line stays "Up to date", the engine believes it is in step and the fault is merge/lookup, not network. |
 | 10 | Does closing and reopening the app change what is shown? | A reload re-pulls and re-merges, so this can "fix" a merge loss temporarily — a strong signal. |
 
@@ -325,10 +334,12 @@ src/lib/api.ts             API_BASE + ApiError (keeps the JSON body)
 src/components/Settings.tsx  shared-roster UI, waiting banner, "Who has access"
 src/components/*.tsx       Dashboard, Families, Attendance, Meetups, Rides, Messages
 public/sw.js               offline shell cache (never /api/)
-android/                   Capacitor shell; app/build.gradle has versionCode 8 / 1.7
+android/                   Capacitor shell; app/build.gradle has versionCode 14 / 1.14
 sites.deploy.json          deploy manifest (worker.js + ./dist)
 handover/sync-probe.mjs    the probe used above
 handover/sync-probe-results.json
+handover/whatsapp-probe.mjs  the WhatsApp route and bot probe (44 assertions)
+release/                   built APKs handed to the owner (gitignored)
 ```
 
 No test framework is installed and there are no automated tests. `tsc --noEmit`
@@ -381,12 +392,14 @@ npm run build
 APK:
 
 ```bash
-export JAVA_HOME=/tmp/android-toolchain/jdk21
+export JAVA_HOME=/tmp/jdk21-extract/jdk-21.0.13.1+2
 export ANDROID_HOME=/tmp/android-toolchain/sdk
 export PATH=$JAVA_HOME/bin:$PATH
 npm run build:app                                  # overwrites dist with the capacitor build
 (cd android && ./gradlew assembleDebug --no-daemon)
 # → android/app/build/outputs/apk/debug/app-debug.apk
+cp android/app/build/outputs/apk/debug/app-debug.apk release/Crusade-Transport-1.14.apk
+# 1.14 bundles assets/public/assets/index-CS9dUIeK.css + index-BxYW6yFG.js
 ```
 
 Gotchas:
@@ -395,12 +408,16 @@ Gotchas:
   `VITE_API_BASE` baked in. Re-run `npm run build` before any web deploy.
 - The Android toolchain lives in `/tmp` and does not survive a VM restore
   (Temurin JDK 21, cmdline-tools, platform 35, build-tools 35.0.0). Reinstall it
-  if missing.
+  if missing. The JDK zip comes from `api.adoptium.net` and has to be extracted
+  with `/c/Windows/System32/tar.exe` — this machine has no `unzip`, and a JDK
+  unpacked without it arrives missing every exe but `java.exe`, which gradle
+  reports as "does not provide the required capabilities: [JAVA_COMPILER]".
+- `dist/` is not committed; rebuild before deploying.
 - The signing key is unchanged since 1.4 (SHA-256
   `f8d47b3e1820e81c610153f4972df554337c0f27a12ce09f81cd45357bcff781`), so new
   builds install over old ones. Keep it that way or phones must uninstall.
 - Bump `versionCode`/`versionName` in `android/app/build.gradle` for every build
-  that reaches a phone. Next build is 9 / "1.8".
+  that reaches a phone. Next build is 15 / "1.15".
 - Never deploy over production to test: create an event with the probe instead.
 
 ---
@@ -527,11 +544,31 @@ that the venue still has internet at the time messages are expected.
 
 | Name | Value |
 |---|---|
-| `OPENWA_BASE_URL` | `https://wa.example.com`, no trailing slash |
+| `GATEWAY_SYNC_KEY` | shared secret the gateway machine uses to publish its own address |
 | `OPENWA_API_KEY` | a session-scoped operator key from OpenWA's dashboard |
 | `OPENWA_SESSION_ID` | the session that owns the WhatsApp number |
 | `OPENWA_WEBHOOK_SECRET` | any long random string, registered on the webhook |
 | `WHATSAPP_EVENT_CODE` | the 6-character code this number speaks for, e.g. `XXXXXX` |
+
+### Where the gateway address comes from
+
+A gateway on a home connection sits behind a tunnel, so its address is not
+baked into a secret. The machine POSTs the address it is on now to
+`/api/whatsapp/gateway` with `x-gateway-sync: <GATEWAY_SYNC_KEY>`; the Worker
+stores it in `gateway_config` and reads the address from there only. There is
+deliberately no environment fallback: `OPENWA_BASE_URL` is no longer read, so
+production cannot point at a hostname that has since died. Only a public https
+origin is accepted — loopback and private ranges are refused, because the
+Worker is the one fetching it, so an accepted address would otherwise be a
+proxy into the deployment's own network. A wrong key answers 403 and an
+address the Worker cannot use answers 400.
+
+On the gateway PC, `gateway-service.mjs` (run through `start-gateway.cmd`) keeps
+OpenWA and cloudflared alive, re-publishes the address whenever the tunnel comes
+back on a new host, and passes `AUTO_START_SESSIONS=true` so a linked session
+reconnects by itself after a reboot. `install-autostart.cmd` copies a shortcut
+into the Startup folder. `/api/whatsapp/status` reports the address in use as
+`gateway` and its `registeredAt` timestamp.
 
 Until `OPENWA_WEBHOOK_SECRET` is set the route answers 503 and nothing can be
 posted to it. `/api/whatsapp/status` (signed in) reports `configured`,
@@ -549,6 +586,10 @@ HMAC.
 
 ### Behaviour worth knowing
 
+- A sender on a WhatsApp privacy id arrives as `…@lid`, not a phone number. Set
+  `RESOLVE_LID_TO_PHONE=true` in the gateway's `.env` (next to `dist/`, loaded at
+  boot) so the delivery also carries `senderPhone`, which the Worker prefers over
+  `from`. Without it every such message answers `unmatched` and nothing appears.
 - Both envelopes are read: v0.30's `{event, data:{from, body, …}}` and older
   open-wa's `{event, payload:{message:{…}}}`.
 - Dropped and answered `200 {applied:false, reason}`: receipts and other events
@@ -563,6 +604,45 @@ HMAC.
   `src/lib/whatsapp.ts` and `worker.js`, so a pasted message and a delivered one
   are read the same way. It is plain JavaScript because the Worker cannot import
   TypeScript; the Worker upload lists it as a second module.
+
+### The line answers for itself
+
+The bot is the same webhook, one step further: after a message has been written
+into the roster, the Worker sends one short reply back through the gateway. It
+lives on the server on purpose — people are answered when nobody has the app
+open, and the wording cannot drift between phones.
+
+| What they sent | What the line answers |
+|---|---|
+| `ARRIVED`, `I'm here` | marked as at the venue, and told to send `READY` for a car |
+| `READY`, `pick us up` | on the list for a car home; someone sends the car and time |
+| `coming`, `on my way` | down as coming, and told to send `ARRIVED` on arrival |
+| `not coming` | marked as not coming |
+| `HELP`, `menu` | the three words the line understands |
+| anything else | the same menu, at most once per ten minutes per number |
+
+Rules it follows:
+
+- **Only a number already on the roster is answered.** Replying to strangers
+  would let anyone make the transport line message from its own number, and
+  would confirm a roster exists here. Unmatched numbers stay `unmatched`.
+- **A reply can never fail a delivery.** It is sent only after the roster write
+  succeeded, with a 6 s timeout, and every error is swallowed: the message is
+  already saved, so a sleeping gateway must not trigger an OpenWA retry.
+- **One menu reply per ten minutes per number** for messages the app cannot use,
+  so a chatty number is not answered line by line. That marker is a row in
+  `whatsapp_seen` (`bot:<digits>:<10-minute bucket>`), pruned with the rest.
+- **`WHATSAPP_BOT=off`** (also `false`/`0`) silences it entirely; unset means on.
+- The reply is stored on the inbox row as `botReply`, so the Messages screen
+  shows both halves of the exchange. Status and send failures are not recorded
+  there — a silent gateway simply leaves `botSent:false` in the webhook response.
+- Wording lives in `botReply`/`botCommand` in `whatsapp-rules.js`, next to the
+  intent rules, so it can be changed without touching the Worker.
+
+`handover/whatsapp-probe.mjs` covers it offline: it registers a fake gateway
+address, stubs `fetch`, and checks the reply target, the wording, the ten-minute
+throttle, that a stranger is never answered, and that `WHATSAPP_BOT=off` is
+respected.
 - The inbox is capped at 200 messages, so the shared document cannot grow past
   `MAX_STATE_BYTES` from WhatsApp traffic alone.
 
@@ -575,17 +655,24 @@ node handover/whatsapp-probe.mjs
 This loads the real `worker.js` against real SQLite (a D1-shaped wrapper over
 `node:sqlite`) and replays both envelope shapes, a duplicate delivery, an
 unmatched number, a group, the line's own message, a receipt, a bad signature
-and an unconfigured deployment. 30 assertions; it is the regression test for
+and an unconfigured deployment, plus the bot: its reply text, the ten-minute
+throttle, that a stranger is never answered, and `WHATSAPP_BOT=off`. 44
+assertions; it is the regression test for
 this route.
 
 ### Not built / not verified
 
-- **Outbound**: the app cannot send WhatsApp messages through the gateway yet.
-  OpenWA's `POST /api/sessions/{id}/messages/send-text` with `X-API-Key` is all
-  that is needed; there is no UI for it.
-- **No real gateway was ever connected.** The route has only been exercised by
-  the probe above, not by OpenWA itself — the exact header name and the
-  `data`/`payload` shape come from its documentation.
+- **Outbound from the app**: the Worker sends the bot's answers, but the app
+  itself has no button to send WhatsApp. OpenWA's
+  `POST /api/sessions/{id}/messages/send-text` with `X-API-Key` is all that is
+  needed; there is no UI for it.
+- **The gateway is live.** The line is linked (`phone: "27XXXXXXXXX"`), the
+  webhook `00000000-0000-0000-0000-000000000000` is registered for
+  `message.received`, and inbound deliveries have been confirmed working end to
+  end. What has *not* been seen yet is the **bot's reply on a real phone** — only
+  the probe has exercised it — so the first message from a `XXXXXX` roster
+  number is still the check to watch: the Messages screen shows it as
+  `botReply`, and the webhook response carries `botSent`.
 - **Ban risk is real.** OpenWA is an unofficial client (whatsapp-web.js or
   Baileys), not Meta's Cloud API. Use a spare number, keep the rate limiter on,
   and never link the owner's main line. For anything regulated, use the official
@@ -593,3 +680,34 @@ this route.
 - OpenWA must stay running and logged in; if the phone unlinks the session, the
   bridge silently stops delivering and only `/api/whatsapp/status` (or OpenWA's
   own dashboard) shows it.
+
+---
+
+## 12. The sidebar and the redesign (1.13 / 1.14)
+
+There is one navigation now. On a laptop the sidebar is a 268 px rail down the
+left of every screen; on a phone the same element is a drawer that slides over
+the page behind a hamburger in the top bar, with a scrim that closes it.
+
+- Markup: `src/App.tsx` — `<aside className="sidebar">`, the `.scrim`, and the
+  `menu-btn` that sets `menuOpen`. The class `menu-open` lands on `.app` and CSS
+  does the rest. Icons are in `src/components/Icons.tsx`.
+- Styles: `src/styles.css`, from `/* ---------- sidebar details ---------- */`
+  to the drawer block at the end. The rail is `position: sticky`; under
+  `max-width: 860px` it becomes `position: fixed` with
+  `transform: translateX(-104%)`, and `.app.menu-open .sidebar` moves it to 0.
+- Every existing class name was kept, so screens that were not touched still
+  match.
+
+**The 1.13 bug (fixed in 1.14).** Tapping the hamburger dimmed the screen and
+showed nothing. The old responsive block near the top of `styles.css` still has
+`.sidebar { display: none }` under `max-width: 860px`; the drawer rules added
+later set position, transform and width but never turned `display` back on, so
+the scrim faded in over a rail that was still `display: none`. The drawer rule
+now begins with `display: flex`. If the rail ever disappears again on a phone,
+check that line first.
+
+Checked at a 390 px viewport: the rail computes `display: flex`, sits at
+`left: -293` closed and `left: 0` open (282 px wide, seven sections), and
+choosing a section closes it and changes the screen. The APK's own WebView was
+not exercised — 1.14 needs installing on the phone to confirm.
