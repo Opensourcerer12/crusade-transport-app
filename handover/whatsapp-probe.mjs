@@ -102,7 +102,6 @@ db.prepare('INSERT INTO events (code, revision, state, updated_at) VALUES (?, 1,
 const env = {
   DB: new D1(db),
   ASSETS: { fetch: () => new Response('assets') },
-  OPENWA_BASE_URL: 'https://gateway.invalid',
   OPENWA_API_KEY: 'probe-key',
   OPENWA_SESSION_ID: 'probe-session',
   OPENWA_WEBHOOK_SECRET: SECRET,
@@ -276,6 +275,112 @@ const unconfigured = await worker.fetch(
   { DB: env.DB },
 );
 check('says so with 503', unconfigured.status === 503, unconfigured.status);
+
+/* ---------- the line answering for itself ---------- */
+
+console.log('Bot replies');
+
+// The gateway is stubbed from here on: every outbound send is recorded instead
+// of leaving the machine, so the probe still needs no network.
+const replies = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes('/messages/send-text')) {
+    replies.push({
+      url: String(url),
+      body: JSON.parse(String(init?.body ?? '{}')),
+      key: init?.headers?.['x-api-key'],
+    });
+    return new Response(JSON.stringify({ messageId: 'BOT-1' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  return realFetch(url, init);
+};
+
+env.GATEWAY_SYNC_KEY = 'probe-gateway-sync-key-0123456789';
+const gateway = await worker.fetch(
+  new Request('https://roster.test/api/whatsapp/gateway', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-gateway-sync': env.GATEWAY_SYNC_KEY },
+    body: JSON.stringify({ baseUrl: 'https://probe-gateway.trycloudflare.com' }),
+  }),
+  env,
+);
+check('gateway address registered', gateway.status === 200, gateway.status);
+
+const answered = await deliver({
+  event: 'message.received',
+  data: {
+    id: 'true_2348031234567@c.us_BOT1',
+    from: '2348031234567@c.us',
+    body: 'We are ready to go home',
+  },
+});
+check('applied before answering', answered.body?.applied === true, answered.body);
+check('one reply sent', replies.length === 1, replies.length);
+check('reply goes to the sender', replies[0]?.body?.chatId === '2348031234567@c.us', replies[0]?.body);
+check('reply is about the car home', /car home/i.test(String(replies[0]?.body?.text)), replies[0]?.body?.text);
+check('reply uses the session key', replies[0]?.key === 'probe-key', replies[0]?.key);
+check('reply names the person', /Ada/.test(String(replies[0]?.body?.text)), replies[0]?.body?.text);
+
+const answeredRow = eventRow().state.messages[0];
+check(
+  'inbox keeps the reply',
+  typeof answeredRow?.botReply === 'string' && answeredRow.botReply.length > 0,
+  answeredRow?.botReply,
+);
+check('response reports the reply', answered.body?.botSent === true, answered.body);
+
+const unclear = await deliver({
+  event: 'message.received',
+  data: {
+    id: 'true_2348031234567@c.us_BOT2',
+    from: '2348031234567@c.us',
+    body: 'Is the bus leaving soon?',
+  },
+});
+check(
+  'an unclear message gets the menu',
+  replies.length === 2 && /ARRIVED/.test(String(replies[1]?.body?.text)),
+  replies[1]?.body?.text,
+);
+check('and was still saved', unclear.body?.applied === true, unclear.body);
+
+await deliver({
+  event: 'message.received',
+  data: {
+    id: 'true_2348031234567@c.us_BOT3',
+    from: '2348031234567@c.us',
+    body: 'And what about tomorrow?',
+  },
+});
+check('a second unclear message is not answered again', replies.length === 2, replies.length);
+
+await deliver({
+  event: 'message.received',
+  data: { id: 'true_2348000000000@c.us_BOT4', from: '2348000000000@c.us', body: 'ready' },
+});
+check('a stranger is never answered', replies.length === 2, replies.length);
+
+env.WHATSAPP_BOT = 'off';
+const quiet = await deliver({
+  event: 'message.received',
+  data: {
+    id: 'true_2348031234567@c.us_BOT5',
+    from: '2348031234567@c.us',
+    body: 'we have arrived',
+  },
+});
+check(
+  'WHATSAPP_BOT=off keeps the line quiet',
+  replies.length === 2 && quiet.body?.applied === true,
+  { replies: replies.length, body: quiet.body },
+);
+delete env.WHATSAPP_BOT;
+
+globalThis.fetch = realFetch;
 
 console.log(failures === 0 ? '\nAll checks passed.' : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);

@@ -69,6 +69,8 @@ export interface InboxMessage {
   memberId?: string;
   /** What the app did with the message. */
   note: string;
+  /** What the WhatsApp line answered by itself, when it said anything. */
+  botReply?: string;
   /** Members of the family before the message was applied, for undo. */
   before?: Member[];
 }

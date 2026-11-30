@@ -61,9 +61,10 @@ function WhatsAppCard({ code }: { code: string }) {
               <strong>Not connected yet.</strong>
               <p className="hint" style={{ marginTop: 4 }}>
                 The line needs a self-hosted OpenWA gateway. Set these on the deployment (Sites →
-                Secrets): <code>OPENWA_BASE_URL</code>, <code>OPENWA_API_KEY</code>,{' '}
+                Secrets): <code>OPENWA_API_KEY</code>,{' '}
                 <code>OPENWA_SESSION_ID</code>, <code>OPENWA_WEBHOOK_SECRET</code> and{' '}
-                <code>WHATSAPP_EVENT_CODE</code>. Until then people can still call, and messages can
+                <code>WHATSAPP_EVENT_CODE</code>. The gateway machine publishes its own address. Until then
+                people can still call, and messages can
                 be pasted in on the Messages screen.
               </p>
             </div>
@@ -100,6 +101,12 @@ function WhatsAppCard({ code }: { code: string }) {
               <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', wordBreak: 'break-all' }}>
                 {webhookUrl()}
               </span>
+            </p>
+            <p className="hint">
+              The line also answers people by itself. <code>ARRIVED</code>, <code>READY</code>,{' '}
+              <code>NOT COMING</code> and <code>HELP</code> get a short reply back, and the reply is
+              kept next to the message on the WhatsApp screen. Add{' '}
+              <code>WHATSAPP_BOT</code> = <code>off</code> to the deployment to keep it quiet.
             </p>
           </div>
         ) : null}

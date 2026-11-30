@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useEffect, useState } from 'react';
 import { useNow, useStore } from '../lib/store';
 import { detectIntent } from '../lib/whatsapp';
+import { bridgeStatus, sendNumber, sendWhatsappMessage } from '../lib/whatsappBridge';
 import { IntentPill, timeAgo, Empty } from './ui';
 import { Icon } from './Icons';
 
@@ -17,19 +18,61 @@ export default function Messages() {
   const [familyId, setFamilyId] = useState(state.families[0]?.id ?? '');
   const [memberId, setMemberId] = useState('');
   const [text, setText] = useState('');
-  const [from, setFrom] = useState('');
   const [result, setResult] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState('');
+  const [bridge, setBridge] = useState<{ configured: boolean; reachable: boolean } | null>(null);
+  const [sentTo, setSentTo] = useState('');
 
   const family = state.families.find((f) => f.id === familyId);
   const intent = useMemo(() => detectIntent(text), [text]);
 
+  useEffect(() => {
+    let live = true;
+    bridgeStatus()
+      .then((next) => {
+        if (live)
+          setBridge({
+            configured: next.configured,
+            reachable: next.reachable,
+          });
+      })
+      .catch(() => {
+        if (live) setBridge(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
   const submit = () => {
     if (!familyId || !text.trim()) return;
-    const message = logMessage({ familyId, memberId: memberId || undefined, text, from });
-    if (message) {
-      setResult(message.note);
-      setText('');
-      setMemberId('');
+    logMessage({ familyId, memberId: memberId || undefined, text, from: family?.phone });
+    setResult('');
+  };
+
+  const send = async () => {
+    const target = sentTo || family?.phone || '';
+    if (!bridge?.configured || sending || !text.trim() || !target) return;
+    setSending(true);
+    setSendError('');
+    setResult('');
+    try {
+      const outcome = await sendWhatsappMessage(target, text);
+      if (!outcome.ok) {
+        if (!outcome.configured) {
+          setSendError('The WhatsApp line has not been set up yet. Paste the message into the inbox instead.');
+        } else {
+          setSendError(outcome.error ?? (outcome.detail ? `Gateway says: ${outcome.detail}` : 'Sending failed.'));
+        }
+        return;
+      }
+      setResult(`Sent to ${sendNumber(target)} via WhatsApp.`);
+      setSentTo('');
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : 'Sending failed.');
+    } finally {
+      setSending(false);
     }
   };
 
@@ -55,6 +98,29 @@ export default function Messages() {
           </div>
           <div className="card-body">
             <div className="form-grid">
+              <div className="field">
+                <label htmlFor="msg-send-to">Send to</label>
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    id="msg-send-to"
+                    className="input"
+                    inputMode="tel"
+                    placeholder={family?.phone || '+234 …'}
+                    value={sentTo}
+                    onChange={(event) => setSentTo(event.target.value)}
+                  />
+                  {bridge?.configured ? (
+                    <button
+                      className="btn sm"
+                      onClick={() => setSentTo(family?.phone ?? '')}
+                      disabled={!family}
+                    >
+                      Use family line
+                    </button>
+                  ) : null}
+                </div>
+                <span className="hint">Leave blank to use the family line.</span>
+              </div>
               <div className="field">
                 <label htmlFor="msg-family">Household</label>
                 <select
@@ -91,15 +157,16 @@ export default function Messages() {
                   ))}
                 </select>
               </div>
-              <div className="field">
+                            <div className="field">
                 <label htmlFor="msg-from">From (number, optional)</label>
                 <input
                   id="msg-from"
                   className="input"
                   inputMode="tel"
                   placeholder={family?.phone || '+234 …'}
-                  value={from}
-                  onChange={(event) => setFrom(event.target.value)}
+                  value={family?.phone ?? ''}
+                  readOnly
+                  aria-label="Family line number"
                 />
               </div>
               <div className="field span-2">
@@ -107,7 +174,9 @@ export default function Messages() {
                 <textarea
                   id="msg-text"
                   className="textarea"
-                  placeholder="Paste what they sent…"
+                  placeholder={family
+                    ? `Reply to ${family.name}, or paste what they sent…`
+                    : 'Type the reply or paste what they sent…'}
                   value={text}
                   onChange={(event) => setText(event.target.value)}
                 />
@@ -127,6 +196,19 @@ export default function Messages() {
               ))}
             </div>
 
+            {bridge?.configured ? (
+              <div className="row" style={{ marginTop: 14, gap: 6 }}>
+              <button
+                className="btn secondary"
+                onClick={send}
+                disabled={sending || !text.trim() || (!sentTo && !family)}
+              >
+                {sending ? 'Sending…' : 'Send to WhatsApp'}
+              </button>
+              {sendError ? <span className="message-note">{sendError}</span> : null}
+            </div>
+            ) : null}
+
             <div className="row" style={{ marginTop: 14 }}>
               <button
                 className="btn primary"
@@ -138,7 +220,8 @@ export default function Messages() {
               {result ? <span className="message-note">{result}</span> : null}
             </div>
           </div>
-        </div>
+        </div
+>
 
         <div className="card">
           <div className="card-head">
@@ -169,6 +252,12 @@ export default function Messages() {
                       </div>
                       <div className="message-text">{message.text}</div>
                       <div className="message-note">{message.note}</div>
+                      {message.botReply ? (
+                        <div className="message-bot">
+                          <Icon name="bot" width={14} height={14} />
+                          <span>{message.botReply}</span>
+                        </div>
+                      ) : null}
                       <div className="row" style={{ gap: 4 }}>
                         {message.before ? (
                           <button className="btn sm ghost" onClick={() => undoMessage(message.id)}>

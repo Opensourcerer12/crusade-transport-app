@@ -11,7 +11,7 @@
  * D1 so they survive redeployments, and every device stays offline-first.
  */
 
-import { detectIntent, digitsOf, sameNumber } from './whatsapp-rules.js';
+import { botCommand, botReply, detectIntent, digitsOf, sameNumber } from './whatsapp-rules.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_STATE_BYTES = 900_000;
@@ -82,7 +82,7 @@ function preflight(request) {
     headers: {
       'access-control-allow-origin': origin,
       'access-control-allow-methods': 'GET, POST, PUT, PATCH, OPTIONS',
-      'access-control-allow-headers': 'content-type, authorization',
+      'access-control-allow-headers': 'content-type, authorization, x-api-key, x-gateway-sync',
       'access-control-max-age': '86400',
       vary: 'Origin',
     },
@@ -117,7 +117,7 @@ async function hashPassword(password, salt) {
   return hex(bits);
 }
 
-function sameSecret(a, b) {
+function gatewayKeyMatches(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -423,7 +423,7 @@ async function login(request, db) {
     return response;
   };
   if (!row) return failed(wrong);
-  if (!sameSecret(await hashPassword(password, row.salt), row.hash)) return failed(wrong);
+  if (!gatewayKeyMatches(await hashPassword(password, row.salt), row.hash)) return failed(wrong);
   // The right password clears the per-email counter, so a mistyped password
   // cannot lock the real owner out for the rest of the window.
   await db
@@ -448,7 +448,7 @@ async function changePassword(request, db, user) {
   }
 
   const row = await db.prepare('SELECT salt, hash FROM users WHERE id = ?').bind(user.id).first();
-  if (!row || !sameSecret(await hashPassword(currentPassword, row.salt), row.hash)) {
+  if (!row || !gatewayKeyMatches(await hashPassword(currentPassword, row.salt), row.hash)) {
     return json({ error: 'That is not your current password.' }, 401);
   }
 
@@ -560,7 +560,7 @@ async function resetPassword(request, db) {
     await db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(user.id).run();
     return reject();
   }
-  if (!sameSecret(await sha256(reset), row.code_hash)) return reject();
+  if (!gatewayKeyMatches(await sha256(reset), row.code_hash)) return reject();
 
   const salt = randomHex(16);
   const hash = await hashPassword(password, salt);
@@ -926,9 +926,124 @@ const WA_MAX_TEXT = 1000;
 const WA_KEEP_MESSAGES = 200;
 const WA_SEEN_DAYS = 30;
 
+/**
+ * The gateway runs on an ordinary PC behind NAT, so its public address changes
+ * whenever its tunnel restarts. The machine registers the address it is on now
+ * (POST /api/whatsapp/gateway) and this table remembers it, which keeps the
+ * deployment from depending on a host baked into its secrets.
+ */
+async function ensureGatewayTable(db) {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS gateway_config (
+         key TEXT PRIMARY KEY,
+         value TEXT NOT NULL,
+         updated_at TEXT NOT NULL
+       )`,
+    )
+    .run();
+}
+
+/** Compares the gateway sync key without leaking where it first differs. */
+function gatewaySyncKeyMatches(given, expected) {
+  if (!given || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1)
+    diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Only a public https origin is accepted. A registered address is fetched by
+ * this Worker, so loopback and private ranges would make it a proxy into the
+ * deployment's own network.
+ */
+function gatewayOrigin(value) {
+  let url = null;
+  try {
+    url = new URL(String(value ?? '').trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:') return null;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isPrivate =
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^(0\.|10\.|127\.|169\.254\.|192\.168\.)/.test(host) ||
+    /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host) ||
+    /^(::1|fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe80)/.test(host);
+  if (isPrivate) return null;
+  return url.origin;
+}
+
+/**
+ * The gateway machine says where it currently listens. It holds a shared sync
+ * key because it is a machine, not a person, and it is not signed in.
+ */
+async function registerGateway(request, env) {
+  const expected = String(env?.GATEWAY_SYNC_KEY ?? '').trim();
+  if (expected.length < 16)
+    return json({ error: 'The gateway sync key is not configured.' }, 503);
+  const given = String(request.headers.get('x-gateway-sync') ?? '').trim();
+  if (!gatewaySyncKeyMatches(given, expected)) return json({ error: 'Not allowed.' }, 403);
+
+  const payload = await request.json().catch(() => null);
+  const base = gatewayOrigin(payload?.baseUrl);
+  if (!base)
+    return json({ error: 'Send a public https address for the gateway.' }, 400);
+
+  const now = new Date().toISOString();
+  await ensureGatewayTable(env.DB);
+  await env.DB.prepare(
+    `INSERT INTO gateway_config (key, value, updated_at)
+     VALUES ('openwa_base_url', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  )
+    .bind(base, now)
+    .run();
+  return json({ ok: true, baseUrl: base, updatedAt: now });
+}
+
+/** The address the machine last registered, or null when it never has. */
+async function registeredGateway(db) {
+  if (!db) return null;
+  try {
+    return await db
+      .prepare("SELECT value, updated_at FROM gateway_config WHERE key = 'openwa_base_url'")
+      .first();
+  } catch {
+    /* the table is created by the first registration */
+    return null;
+  }
+}
+
+/**
+ * Environment config with the registered address layered on top, so a tunnel
+ * that comes back on a new host needs no redeploy and no secret change.
+ */
+async function whatsappConfigResolved(env) {
+  const fromEnv = whatsappConfig(env);
+  const registered = await registeredGateway(env?.DB);
+  const base = String(registered?.value ?? '').trim().replace(/\/+$/, '');
+  if (!base) return fromEnv;
+  return {
+    ...fromEnv,
+    base,
+    registeredAt: registered?.updated_at ?? null,
+    configured: Boolean(base && fromEnv.key && fromEnv.session),
+  };
+}
+
 function whatsappConfig(env) {
   const value = (name) => String(env?.[name] ?? '').trim();
-  const base = value('OPENWA_BASE_URL').replace(/\/+$/, '');
+  const base = ''; // the gateway publishes its address; there is no env fallback
+  // The line answers people by itself unless this is switched off. "off",
+  // "false" and "0" all silence it.
+  const botFlag = value('WHATSAPP_BOT').toLowerCase();
+  const bot = !(botFlag === 'off' || botFlag === 'false' || botFlag === '0');
   const key = value('OPENWA_API_KEY');
   const session = value('OPENWA_SESSION_ID');
   return {
@@ -937,7 +1052,8 @@ function whatsappConfig(env) {
     session,
     secret: value('OPENWA_WEBHOOK_SECRET'),
     code: value('WHATSAPP_EVENT_CODE').toUpperCase(),
-    configured: Boolean(base && key && session),
+    bot,
+    configured: false, // whatsappConfigResolved knows the address, so it decides
   };
 }
 
@@ -976,11 +1092,11 @@ function waInbound(payload) {
   if (/@g\.us$/i.test(chat) || message.isGroup === true || message.isGroupMsg === true) {
     return { reason: 'group' };
   }
-  const sender = String(message.senderPhone ?? message.from ?? '');
+    const sender = String(message.senderPhone ?? message.from ?? '');
   const digits = digitsOf(sender.split('@')[0]);
-  const text = String(message.body ?? message.caption ?? '').trim();
+  const text = String(message.body ?? message.caption ?? '').slice(0, WA_MAX_TEXT).trim();
   if (digits.length < 7 || !text) return { reason: 'empty' };
-  return { id: String(message.id ?? ''), digits, text: text.slice(0, WA_MAX_TEXT) };
+  return { id: String(message.id ?? ''), digits, text };
 }
 
 /** Which household wrote in, skipping households and people already removed. */
@@ -1044,8 +1160,59 @@ function waApplyIntent(family, memberId, intent) {
  * One inbound WhatsApp message, from OpenWA's server rather than an account, so
  * it authenticates with the webhook's HMAC signature instead of a session.
  */
+/**
+ * The reply this message earns, or '' for silence.
+ *
+ * Only a number already on the roster is answered: replying to anyone else
+ * would let a stranger make the transport line send messages from its own
+ * number, and would confirm to them that a roster exists here.
+ */
+function waBotText(config, state, found, intent, text) {
+  if (!config.bot) return '';
+  const member = found.memberId
+    ? listOf(found.family.members).find((each) => each.id === found.memberId)
+    : null;
+  return botReply({
+    intent,
+    // The family line writes for the household, so it gets the household name.
+    name: member?.name ?? found.family.name,
+    eventName: state?.settings?.eventName,
+    command: botCommand(text),
+  }).slice(0, WA_MAX_TEXT);
+}
+
+/**
+ * Sends one reply from the line. A reply is a courtesy on top of a message that
+ * was already saved, so every failure here is swallowed: the gateway must never
+ * turn "I saved it but could not answer" into a retried delivery.
+ */
+async function waSendBot(config, digits, text) {
+  if (!text || !config.base || !config.key || !config.session) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(
+      `${config.base}/api/sessions/${config.session}/messages/send-text`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': config.key,
+        },
+        body: JSON.stringify({ chatId: `${digits}@c.us`, text }),
+        signal: controller.signal,
+      },
+    );
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function whatsappInbound(request, env) {
-  const config = whatsappConfig(env);
+  const config = await whatsappConfigResolved(env);
   if (!config.secret) {
     return json({ error: 'The WhatsApp bridge has no webhook secret configured.' }, 503);
   }
@@ -1056,8 +1223,8 @@ async function whatsappInbound(request, env) {
   const header = request.headers.get('X-OpenWA-Signature') ?? '';
   const signed = header.replace(/^sha256=/i, '').trim().toLowerCase();
   const queryKey = new URL(request.url).searchParams.get('key') ?? '';
-  const signatureOk = signed.length > 0 && sameSecret(await hmacHex(config.secret, raw), signed);
-  if (!signatureOk && !(queryKey && sameSecret(queryKey, config.secret))) {
+  const signatureOk = signed.length > 0 && gatewayKeyMatches(await hmacHex(config.secret, raw), signed);
+  if (!signatureOk && !(queryKey && gatewayKeyMatches(queryKey, config.secret))) {
     return json({ error: 'Signature check failed.' }, 401);
   }
 
@@ -1115,6 +1282,18 @@ async function whatsappInbound(request, env) {
     }
 
     const intent = detectIntent(message.text);
+    // One menu reply per ten minutes when the message says nothing the app can
+    // use, so a chatty number is not answered line by line. Anything that
+    // changed the roster, and an explicit HELP, is always answered.
+    let reply = waBotText(config, state, found, intent, message.text);
+    if (reply && intent === 'unknown' && !botCommand(message.text)) {
+      const bucket = Math.floor(Date.now() / 600_000);
+      const quiet = await db
+        .prepare('INSERT OR IGNORE INTO whatsapp_seen (id, at) VALUES (?, ?)')
+        .bind(`bot:${message.digits}:${bucket}`, now)
+        .run();
+      if (!quiet?.meta?.changes) reply = '';
+    }
     const { members, note } = waApplyIntent(found.family, found.memberId, intent);
     let highest = waSeq(found.family);
     for (const member of members) highest = Math.max(highest, waSeq(member));
@@ -1129,6 +1308,9 @@ async function whatsappInbound(request, env) {
       familyId: found.family.id,
       memberId: found.memberId,
       note: `WhatsApp: ${note}`,
+      // What the line said back, so the coordinator can see the other half of
+      // the exchange on the Messages screen.
+      botReply: reply || undefined,
       // Kept so the person reading it can undo the status change.
       before: found.family.members ?? [],
     };
@@ -1154,6 +1336,9 @@ async function whatsappInbound(request, env) {
       .bind(payloadText, now, config.code, row.revision)
       .run();
     if (written?.meta?.changes) {
+      // Sent after the roster is saved, never retried: the message is already
+      // recorded, and a sleeping gateway must not fail the delivery.
+      const botSent = await waSendBot(config, message.digits, reply);
       await db
         .prepare('DELETE FROM whatsapp_seen WHERE at < ?')
         .bind(new Date(Date.now() - WA_SEEN_DAYS * 86_400_000).toISOString())
@@ -1161,7 +1346,9 @@ async function whatsappInbound(request, env) {
       return json({
         accepted: true,
         applied: true,
+        bot: reply || null,
         family: found.label,
+        botSent,
         intent,
         revision: row.revision + 1,
       });
@@ -1176,7 +1363,7 @@ async function whatsappInbound(request, env) {
 
 /** Whether the gateway is set up, and whether it answers right now. */
 async function whatsappStatus(env) {
-  const config = whatsappConfig(env);
+  const config = await whatsappConfigResolved(env);
   const status = {
     configured: config.configured,
     hasSecret: Boolean(config.secret),
@@ -1184,6 +1371,8 @@ async function whatsappStatus(env) {
     session: config.session || null,
     reachable: false,
   };
+  status.gateway = config.base ? new URL(config.base).host : null;
+  status.registeredAt = config.registeredAt ?? null;
   if (!config.configured) return json(status);
 
   // The gateway is on someone else's machine and may be asleep, so this probe
@@ -1225,6 +1414,13 @@ async function handle(request, url, env, user) {
 
   // OpenWA's server posts here, so this route proves itself with the webhook's
   // signature instead of an account.
+  // The gateway machine reports its own address here, so a tunnel that comes
+  // back on a new host does not leave the deployment pointing at a dead one.
+  if (path === '/api/whatsapp/gateway') {
+    if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    return registerGateway(request, env);
+  }
+
   if (path === '/api/whatsapp/webhook') {
     if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
     return whatsappInbound(request, env);
@@ -1233,7 +1429,9 @@ async function handle(request, url, env, user) {
   // Everything below needs a signed-in account.
   if (!user) return json({ error: 'Sign in to use the shared roster.' }, 401);
 
-  if (path === '/api/whatsapp/status' && method === 'GET') return whatsappStatus(env);
+    if (path === '/api/whatsapp/status' && method === 'GET') return whatsappStatus(env);
+
+  if (path === '/api/whatsapp/send' && method === 'POST') return whatsappSend(request, env, user);
 
   if (path === '/api/event') {
     if (method === 'POST') return createEvent(request, db, user);
@@ -1307,6 +1505,83 @@ async function handle(request, url, env, user) {
   return json({ error: 'Not found' }, 404);
 }
 
+/**
+ * A signed-in account sends one text message through the same OpenWA gateway that
+ * posts inbound deliveries here. It is optional: an unconfigured bridge returns a
+ * clear 503 and the app degrades to pasting messages in by hand.
+ */
+async function whatsappSend(request, env, user) {
+  const config = await whatsappConfigResolved(env);
+  if (!config.configured)
+    return json({ error: 'The WhatsApp bridge has no gateway set up.', configured: false }, 503);
+
+  const payload = await request.json().catch(() => null);
+  const text = String(payload?.text ?? '').trim();
+  const to = String(payload?.to ?? '').trim();
+  if (!text) return json({ error: 'Send the message text.' }, 400);
+  if (!to) return json({ error: 'Send the number to message.' }, 400);
+  if (text.length > WA_MAX_TEXT)
+    return json({ error: 'The message is too long for WhatsApp.' }, 400);
+  const digits = digitsOf(to);
+  if (digits.length < 7) return json({ error: 'That number looks wrong.' }, 400);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(
+      `${config.base}/api/sessions/${config.session}/messages/send-text`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': config.key,
+        },
+        body: JSON.stringify({ chatId: `${digits}@c.us`, text }),
+        signal: controller.signal,
+      },
+    );
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const parsed = await response.json();
+        detail = parsed?.message ?? parsed?.error ?? '';
+      } catch {
+        detail = await response.text();
+      }
+      return json(
+        {
+          error: 'The WhatsApp gateway did not accept the message.',
+          detail: detail.slice(0, 500),
+          configured: true,
+        },
+        response.status < 500 ? 400 : 502,
+      );
+    }
+
+    let sent = true;
+    let ok = null;
+    try {
+      ok = await response.json();
+    } catch {
+      /* the send endpoint may return text; keep going with what we have */
+    }
+    if (ok && typeof ok === 'object') {
+      if ('messageId' in ok) sent = String(ok.messageId);
+      else if ('id' in ok) sent = String(ok.id);
+    }
+
+    return json({ ok: true, configured: true, sent });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError')
+      return json({ error: 'The WhatsApp gateway did not answer in time.', configured: true }, 504);
+    return json({ error: 'The WhatsApp gateway could not be reached.', configured: true }, 502);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1330,3 +1605,4 @@ export default {
     }
   },
 };
+

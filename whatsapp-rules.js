@@ -59,3 +59,51 @@ export function sameNumber(a, b) {
   if (left.length < 7 || right.length < 7) return false;
   return left.endsWith(right) || right.endsWith(left);
 }
+
+/**
+ * A word that means something to the line itself rather than to the roster.
+ *
+ * @param {string} text
+ * @returns {'help'|'stop'|null}
+ */
+export function botCommand(text) {
+  const value = String(text ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?\s]+$/g, '');
+  if (/^(help|menu|info|command|commands|\?)$/.test(value)) return 'help';
+  if (/^(stop|unsubscribe|remove me)$/.test(value)) return 'stop';
+  return null;
+}
+
+/**
+ * What the line says back, or `''` when it should stay quiet.
+ *
+ * The reply is written to be read on a phone at a noisy venue: one sentence of
+ * thanks, one of what happens next, and never more than a WhatsApp preview shows.
+ * `name` is the person who wrote in, and `eventName` is only used for the menu.
+ *
+ * @param {{ intent?: string, name?: string, eventName?: string, command?: string|null }} input
+ * @returns {string}
+ */
+export function botReply({ intent, name, eventName, command } = {}) {
+  const who = String(name ?? '').trim();
+  const event = String(eventName ?? '').trim();
+
+  if (command === 'stop')
+    return 'There is nothing to unsubscribe from: this number only answers transport questions. Ask the coordinator to take you off the list.';
+
+  if (command === 'help' || intent === 'unknown') {
+    const lead = event ? `${event}: ` : 'Transport line: ';
+    return `${lead}reply ARRIVED when you reach the venue, READY when you want a car home, or NOT COMING. Your name updates itself; anything else is read by a person.`;
+  }
+
+  const thanks = who ? `Thank you, ${who}.` : 'Thank you.';
+  if (intent === 'arrived')
+    return `${thanks} You are marked as at the venue. Reply READY when you want a car home.`;
+  if (intent === 'ready')
+    return `${thanks} You are on the list for a car home, and someone will send you the car and the time.`;
+  if (intent === 'going') return `${thanks} You are down as coming. Reply ARRIVED when you get here.`;
+  if (intent === 'declined') return `${thanks} You are marked as not coming.`;
+  return '';
+}
