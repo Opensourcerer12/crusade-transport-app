@@ -13,14 +13,32 @@ import { loadInvite, saveInvite } from './lib/invite';
 import { countsOf, useStore } from './lib/store';
 import type { TabId } from './lib/types';
 
-const NAV: { id: TabId; label: string; short: string; icon: IconName }[] = [
-  { id: 'overview', label: 'Overview', short: 'Overview', icon: 'grid' },
-  { id: 'families', label: 'Families', short: 'Families', icon: 'users' },
-  { id: 'coming', label: "Who's coming", short: 'Coming', icon: 'check' },
-  { id: 'meetups', label: 'Meet-up areas', short: 'Meet-ups', icon: 'pin' },
-  { id: 'rides', label: 'Rides', short: 'Rides', icon: 'car' },
-  { id: 'messages', label: 'WhatsApp log', short: 'Messages', icon: 'chat' },
-  { id: 'settings', label: 'Settings', short: 'Settings', icon: 'sliders' },
+/**
+ * The sidebar is grouped by what a coordinator is doing at that moment, rather
+ * than by screen: what is happening today, the list itself, and the setup that
+ * only needs visiting twice.
+ */
+const NAV_GROUPS: { label: string; items: { id: TabId; label: string; icon: IconName }[] }[] = [
+  {
+    label: 'Today',
+    items: [
+      { id: 'overview', label: 'Overview', icon: 'grid' },
+      { id: 'coming', label: "Who's coming", icon: 'check' },
+      { id: 'messages', label: 'WhatsApp', icon: 'chat' },
+    ],
+  },
+  {
+    label: 'Roster',
+    items: [
+      { id: 'families', label: 'Families', icon: 'users' },
+      { id: 'meetups', label: 'Meet-up areas', icon: 'pin' },
+      { id: 'rides', label: 'Rides', icon: 'car' },
+    ],
+  },
+  {
+    label: 'Setup',
+    items: [{ id: 'settings', label: 'Settings', icon: 'sliders' }],
+  },
 ];
 
 /** How far a finger has to travel before letting go refreshes the roster. */
@@ -47,6 +65,7 @@ function RefreshIcon() {
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('overview');
+  const [menuOpen, setMenuOpen] = useState(false);
   const { state, sync, refreshNow, joinSharedEvent } = useStore();
   const { session } = useAuth();
   const counts = countsOf(state);
@@ -97,6 +116,36 @@ export default function App() {
   useEffect(() => {
     window.scrollTo({ top: 0 });
   }, [tab]);
+
+  // Phones get the same sidebar as a drawer, so it needs to close itself when
+  // the screen is widened while it is open, and to hold the page still behind it.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = previous;
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const wide = window.matchMedia('(min-width: 861px)');
+    const settle = () => {
+      if (wide.matches) setMenuOpen(false);
+    };
+    if (wide.addEventListener) wide.addEventListener('change', settle);
+    else if (wide.addListener) wide.addListener(settle);
+    return () => {
+      if (wide.removeEventListener) wide.removeEventListener('change', settle);
+      else if (wide.removeListener) wide.removeListener(settle);
+    };
+  }, []);
 
   // Pulling down at the top of the page asks the server again. A phone has no
   // other obvious place to put that gesture, and the laptop gets the button.
@@ -170,8 +219,20 @@ export default function App() {
     coming: { title: "Who's coming", sub: 'Attendance and going-home status for everyone' },
     meetups: { title: 'Meet-up areas', sub: 'Where groups can gather for one pick-up' },
     rides: { title: 'Rides', sub: 'Shared cars to the venue and home again' },
-    messages: { title: 'WhatsApp log', sub: 'Messages that update the list for you' },
+    messages: { title: 'WhatsApp', sub: 'What people sent, and what the line answered' },
     settings: { title: 'Settings', sub: 'Function, venue, ride rules and your data' },
+  };
+
+  const syncTone =
+    sync.status === 'error' || sync.status === 'offline'
+      ? 'bad'
+      : sync.status === 'syncing' || sync.pending
+        ? 'warn'
+        : '';
+
+  const openTab = (id: TabId) => {
+    setTab(id);
+    setMenuOpen(false);
   };
 
   // The roster lives on the server, so nothing is shown until an account is
@@ -179,37 +240,63 @@ export default function App() {
   if (!session) return <SignIn />;
 
   return (
-    <div className="app">
-      <aside className="sidebar">
+    <div className={menuOpen ? 'app menu-open' : 'app'}>
+      <div className="scrim" aria-hidden="true" onClick={() => setMenuOpen(false)} />
+
+      <aside className="sidebar" id="app-sidebar">
         <div className="brand">
           <span className="brand-mark">
-            <Icon name="route" style={{ color: '#eafff6' }} />
+            <Icon name="route" />
           </span>
           <span className="brand-text">
             <strong>Crusade Transport</strong>
-            <span>Coordinator</span>
+            <span>Transport desk</span>
           </span>
+          <button
+            className="drawer-close"
+            onClick={() => setMenuOpen(false)}
+            aria-label="Close menu"
+          >
+            <Icon name="close" />
+          </button>
         </div>
 
         <nav className="nav" aria-label="Sections">
-          {NAV.map((item) => (
-            <button
-              key={item.id}
-              className={item.id === tab ? 'nav-item active' : 'nav-item'}
-              onClick={() => setTab(item.id)}
-              aria-current={item.id === tab ? 'page' : undefined}
-            >
-              <Icon name={item.icon} />
-              <span className="nav-label">{item.label}</span>
-              {badges[item.id] ? <span className="nav-badge">{badges[item.id]}</span> : null}
-            </button>
+          {NAV_GROUPS.map((group) => (
+            <div className="nav-group" key={group.label}>
+              <span className="nav-heading">{group.label}</span>
+              {group.items.map((item) => (
+                <button
+                  key={item.id}
+                  className={item.id === tab ? 'nav-item active' : 'nav-item'}
+                  onClick={() => openTab(item.id)}
+                  aria-current={item.id === tab ? 'page' : undefined}
+                >
+                  <Icon name={item.icon} />
+                  <span className="nav-label">{item.label}</span>
+                  {badges[item.id] ? <span className="nav-badge">{badges[item.id]}</span> : null}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
 
         <div className="sidebar-foot">
-          {counts.families} families · {counts.people} people
-          <br />
-          {sync.code ? `Shared · ${sync.code}` : 'Saved on this device'}
+          <div className="rail-card">
+            <span className="rail-label">Shared roster</span>
+            <span className="rail-value">
+              <span className={`sync-dot ${syncTone}`} />
+              {sync.code ? sync.code : 'This device only'}
+            </span>
+            <span className="rail-value muted">
+              {counts.families} families · {counts.people} people
+            </span>
+          </div>
+          <div className="rail-account">
+            <span className="rail-label">Signed in</span>
+            <span className="rail-value">{session.user.email}</span>
+            {sync.role ? <span className="rail-role">{sync.role}</span> : null}
+          </div>
         </div>
       </aside>
 
@@ -226,6 +313,15 @@ export default function App() {
               : 'Pull to refresh'}
         </div>
         <header className="topbar">
+          <button
+            className="btn ghost icon menu-btn"
+            onClick={() => setMenuOpen(true)}
+            aria-label="Open menu"
+            aria-controls="app-sidebar"
+            aria-expanded={menuOpen}
+          >
+            <Icon name="menu" width={20} height={20} />
+          </button>
           <div className="topbar-title">
             <h1>{titles[tab].title}</h1>
             <p>{titles[tab].sub}</p>
@@ -277,7 +373,7 @@ export default function App() {
               {sync.error || 'This list has not reached the other devices yet.'}
             </div>
           ) : null}
-          {tab === 'overview' ? <Dashboard onNavigate={setTab} /> : null}
+          {tab === 'overview' ? <Dashboard onNavigate={openTab} /> : null}
           {tab === 'families' ? <Families /> : null}
           {tab === 'coming' ? <AttendanceScreen /> : null}
           {tab === 'meetups' ? <Meetups /> : null}
@@ -285,20 +381,6 @@ export default function App() {
           {tab === 'messages' ? <Messages /> : null}
           {tab === 'settings' ? <SettingsScreen /> : null}
         </main>
-
-        <nav className="mobile-nav" aria-label="Sections">
-          {NAV.map((item) => (
-            <button
-              key={item.id}
-              className={item.id === tab ? 'active' : ''}
-              onClick={() => setTab(item.id)}
-              aria-current={item.id === tab ? 'page' : undefined}
-            >
-              <Icon name={item.icon} />
-              {item.short}
-            </button>
-          ))}
-        </nav>
       </div>
     </div>
   );

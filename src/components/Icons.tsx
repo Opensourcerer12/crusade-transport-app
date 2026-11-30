@@ -13,7 +13,10 @@ export type IconName =
   | 'trash'
   | 'download'
   | 'upload'
-  | 'route';
+  | 'route'
+  | 'menu'
+  | 'close'
+  | 'bot';
 
 const PATHS: Record<IconName, JSX.Element> = {
   grid: (
@@ -62,6 +65,18 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M4 8h9M17 8h3M4 16h3M11 16h9" />
       <circle cx="15" cy="8" r="2.1" />
       <circle cx="9" cy="16" r="2.1" />
+    </>
+  ),
+  menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  close: <path d="M6 6l12 12M18 6 6 18" />,
+  bot: (
+    <>
+      <rect x="4" y="7.5" width="16" height="12" rx="4" />
+      <path d="M12 4.5v3" />
+      <circle cx="12" cy="3.4" r="1.2" />
+      <circle cx="9.3" cy="12.6" r="0.9" />
+      <circle cx="14.7" cy="12.6" r="0.9" />
+      <path d="M9.6 16.2h4.8" />
     </>
   ),
   plus: <path d="M12 5v14M5 12h14" />,
