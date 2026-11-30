@@ -254,10 +254,6 @@ button {
   width: 100%;
 }
 
-.mobile-nav {
-  display: none;
-}
-
 /* ---------- buttons ---------- */
 
 .btn {
@@ -1157,52 +1153,6 @@ table.table {
     padding: 16px 14px 96px;
   }
 
-  .mobile-nav {
-    display: flex;
-    gap: 2px;
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: #0d2b24;
-    /* env() arrived in Chromium 69; the plain padding covers EMUI 9. */
-    padding: 6px;
-    padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
-    overflow-x: auto;
-    z-index: 60;
-    scrollbar-width: none;
-  }
-
-  .mobile-nav::-webkit-scrollbar {
-    display: none;
-  }
-
-  .mobile-nav button {
-    flex: 0 0 auto;
-    min-width: 62px;
-    border: 0;
-    background: transparent;
-    color: #a9c5bb;
-    font-size: 10.5px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 3px;
-    padding: 6px 8px;
-    border-radius: 9px;
-    cursor: pointer;
-  }
-
-  .mobile-nav button svg {
-    width: 19px;
-    height: 19px;
-  }
-
-  .mobile-nav button.active {
-    background: rgba(47, 174, 134, 0.2);
-    color: #fff;
-  }
-
   .member-editor {
     grid-template-columns: 1fr 1fr;
     gap: 6px;
@@ -1390,10 +1340,6 @@ table.table {
   margin-top: 6px;
 }
 
-.no-flex-gap .mobile-nav button svg {
-  margin-bottom: 3px;
-}
-
 .no-flex-gap .card-body[style*='flex'] > * + * {
   margin-top: 10px;
 }
@@ -1455,8 +1401,7 @@ table.table {
   margin-left: 14px;
 }
 
-.no-flex-gap .seg > * + *,
-.no-flex-gap .mobile-nav > * + * {
+.no-flex-gap .seg > * + * {
   margin-left: 2px;
 }
 
@@ -1851,10 +1796,6 @@ table.table {
 }
 
 /* ---------- the same sidebar, as a drawer, on a phone ---------- */
-
-.app .mobile-nav {
-  display: none;
-}
 
 @media (max-width: 860px) {
   .app {
