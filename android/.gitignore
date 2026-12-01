@@ -90,12 +90,10 @@ lint/tmp/
 *.hprof
 
 # Cordova plugins for Capacitor
-capacitor-cordova-android-plugins
+# Committed (not ignored): settings.gradle includes this for a clean-clone Gradle build.
 
 # Copied web assets
-app/src/main/assets/public
+# Committed (not ignored): prebuilt web bundle, so android/ builds without the npm toolchain.
 
 # Generated Config files
-app/src/main/assets/capacitor.config.json
-app/src/main/assets/capacitor.plugins.json
-app/src/main/res/xml/config.xml
+# Committed (not ignored): generated Capacitor config read by the app at runtime.

@@ -1,0 +1,12 @@
+{
+	"appId": "app.crusadetransport.coordinator",
+	"appName": "Crusade Transport",
+	"webDir": "dist",
+	"android": {
+		"allowMixedContent": false
+	},
+	"server": {
+		"androidScheme": "https",
+		"hostname": "localhost"
+	}
+}
