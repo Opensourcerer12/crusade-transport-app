@@ -1,0 +1,3 @@
+Roster numbers can now get a reply from the transport line on WhatsApp.
+The phone menu opens correctly and reaches every screen.
+One sidebar on desktop and a drawer on phones, with a cleaner roster layout.
