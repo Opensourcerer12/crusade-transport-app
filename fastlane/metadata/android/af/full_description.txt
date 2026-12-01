@@ -1,0 +1,3 @@
+Crusade Transport help 'n groep gesinne om vervoer vir 'n gedeelde rooster te reël en te volg. Dit is 'n React-webapp in 'n Capacitor-omhulsel, met 'n Cloudflare Worker en 'n D1-databasis as rugsteun.
+
+Die opsionele WhatsApp-kennisgewingfunksie maak staat op een spesifieke, self-gehoste OpenWA-gateway. Om dit na 'n ander bediener te wys, vereis veranderinge aan die app en sy konfigurasie; daarom het die app die "Tethered Network Services"-anti-kenmerk. Die kernrooster werk sonder dit.
