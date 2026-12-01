@@ -1,0 +1,3 @@
+Crusade Transport helps a group of families arrange and track transport for a shared roster. It is a Capacitor-wrapped React web app backed by a Cloudflare Worker and a D1 database.
+
+The optional WhatsApp notification feature depends on one specific, self-hosted OpenWA gateway instance. Pointing it at a different server requires changing the app and its configuration, which is why the app is marked with the Tethered Network Services anti-feature. Core roster coordination works without it.
