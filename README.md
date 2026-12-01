@@ -42,3 +42,7 @@ npm run build      # typecheck, then a static build into dist/
 `worker.js` serves `dist/` through the assets binding and handles `/api/*`.
 `sites.deploy.json` is the deployment manifest for that Worker plus the built
 assets.
+
+## License
+
+Crusade Transport is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License, version 3 only, as published by the Free Software Foundation. See [LICENSE](LICENSE).
