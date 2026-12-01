@@ -1,4 +1,5 @@
-# Draft for https://gitlab.com/fdroid/fdroiddata as metadata/app.crusadetransport.coordinator.yml.
+AntiFeatures:
+  - TetheredNet
 Categories:
   - Navigation
 License: AGPL-3.0-only
@@ -29,10 +30,14 @@ Builds:
     versionCode: 14
     commit: 40e983141dbf0548a5a761c59fceba24eb3c4324
     subdir: android
+    sudo:
+      - apt-get update
+      - apt-get install -y nodejs npm
     gradle:
       - yes
     prebuild:
-      - npm ci --no-audit --no-fund
+      - cd ..
+      - npm ci --omit=dev --no-audit --no-fund
     scandelete:
       - node_modules
 
@@ -40,6 +45,3 @@ AutoUpdateMode: None
 UpdateCheckMode: None
 CurrentVersion: '1.14'
 CurrentVersionCode: 14
-
-AntiFeatures:
-  - TetheredNet
