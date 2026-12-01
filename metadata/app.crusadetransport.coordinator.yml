@@ -27,7 +27,7 @@ Repo: https://github.com/Opensourcerer12/crusade-transport-app.git
 Builds:
   - versionName: '1.14'
     versionCode: 14
-    commit: fc6445325d9fbe2a8ae1ad4555975076c62e77b5
+    commit: 40e983141dbf0548a5a761c59fceba24eb3c4324
     subdir: android
     gradle:
       - yes
