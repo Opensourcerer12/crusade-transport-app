@@ -1,14 +1,12 @@
-# Draft for a merge request to https://gitlab.com/fdroid/fdroiddata.
-# Still missing: License (must match a LICENSE file in the app repo), the
-# public Repo URL, and SourceCode/IssueTracker/AuthorName details.
+# Draft for https://gitlab.com/fdroid/fdroiddata as metadata/app.crusadetransport.coordinator.yml.
 Categories:
   - Navigation
-License: TBD
-AuthorName: TBD
+License: AGPL-3.0-only
+AuthorName: Crusade Transport contributors
 WebSite: https://crusade-transport-75kg9y.freebuff.site
-SourceCode: TBD
-IssueTracker: TBD
-Changelog: TBD
+SourceCode: https://github.com/Opensourcerer12/crusade-transport-app
+IssueTracker: https://github.com/Opensourcerer12/crusade-transport-app/issues
+Changelog: https://github.com/Opensourcerer12/crusade-transport-app/releases
 
 AutoName: Crusade Transport
 Summary: Coordinate transport for a shared family roster
@@ -24,12 +22,12 @@ Description: |
   coordination works without it.
 
 RepoType: git
-Repo: TBD
+Repo: https://github.com/Opensourcerer12/crusade-transport-app.git
 
 Builds:
   - versionName: '1.14'
     versionCode: 14
-    commit: b89af6324e32ae25edce0137511b4cf4db08ac59
+    commit: fc6445325d9fbe2a8ae1ad4555975076c62e77b5
     subdir: android
     gradle:
       - yes
