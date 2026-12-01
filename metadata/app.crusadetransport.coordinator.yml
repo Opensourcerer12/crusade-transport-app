@@ -1,0 +1,47 @@
+# Draft for a merge request to https://gitlab.com/fdroid/fdroiddata.
+# Still missing: License (must match a LICENSE file in the app repo), the
+# public Repo URL, and SourceCode/IssueTracker/AuthorName details.
+Categories:
+  - Navigation
+License: TBD
+AuthorName: TBD
+WebSite: https://crusade-transport-75kg9y.freebuff.site
+SourceCode: TBD
+IssueTracker: TBD
+Changelog: TBD
+
+AutoName: Crusade Transport
+Summary: Coordinate transport for a shared family roster
+Description: |
+  Crusade Transport helps a group of families arrange and track transport for
+  a shared roster. It is a Capacitor-wrapped React web app backed by a
+  Cloudflare Worker and a D1 database.
+
+  The optional WhatsApp notification feature depends on one specific,
+  self-hosted OpenWA gateway instance. Pointing it at a different server
+  requires changing the app and its configuration, which is why the app is
+  marked with the Tethered Network Services anti-feature. Core roster
+  coordination works without it.
+
+RepoType: git
+Repo: TBD
+
+Builds:
+  - versionName: '1.14'
+    versionCode: 14
+    commit: b89af6324e32ae25edce0137511b4cf4db08ac59
+    subdir: android
+    gradle:
+      - yes
+    prebuild:
+      - npm ci --no-audit --no-fund
+    scandelete:
+      - node_modules
+
+AutoUpdateMode: None
+UpdateCheckMode: None
+CurrentVersion: '1.14'
+CurrentVersionCode: 14
+
+AntiFeatures:
+  - TetheredNet
